@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Backend runtime files
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/outputs/*
+!backend/outputs/.gitkeep
+backend/*-dev.*.log
+backend/**/*.log
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/dist/
+frontend/.env.local
+frontend/*-dev.*.log
+frontend/**/*.log
+frontend/tsconfig.tsbuildinfo
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local dev process notes
+.dev-pids
+.frontend-dev-pid
+.backend-dev-pid
+.git/
+.repo-git/
+
+# Local binaries and sample/private documents
+Tesseract-OCR/
+test doc/
+*.xlsx
+*.xls
+*.pdf
+*.png
+!docs/**/*.pdf
+!docs/**/*.png
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
