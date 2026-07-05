@@ -35,7 +35,7 @@ ESTIMATE_COLUMNS = [
     ("grand_total", "Grand Total", "money", 16),
     ("calculated_grand_total", "Calculated Grand Total", "money", 20),
     ("grand_total_difference", "Grand Total Difference", "money", 22),
-    ("source_file", "Source PDF Filename", "text", 30),
+    ("source_file", "Source Filename", "text", 30),
     ("extraction_method", "Extraction Method Used", "text", 24),
     ("status", "Status", "status", 16),
     ("issue_count", "Issue Count", "integer", 12),
@@ -44,7 +44,7 @@ ESTIMATE_COLUMNS = [
 
 STATEMENT_COLUMNS = [
     ("record_id", "Record ID", "text", 18),
-    ("source_file", "Source PDF Filename", "text", 30),
+    ("source_file", "Source Filename", "text", 30),
     ("account_number", "Account Number", "text", 22),
     ("statement_holder", "Statement Holder", "text", 28),
     ("bank_name", "Bank Name", "text", 28),
@@ -91,7 +91,7 @@ STATEMENT_ALWAYS_COLUMNS = {
 }
 
 ERROR_COLUMNS = [
-    ("source_file", "Source PDF Filename", "text", 34),
+    ("source_file", "Source Filename", "text", 34),
     ("error_message", "Error Message", "long_text", 90),
     ("status", "Status", "status", 16),
 ]
@@ -498,7 +498,7 @@ def _write_summary_sheet(
     worksheet.set_column(1, 1, 22)
     worksheet.set_column(3, 4, 28)
 
-    worksheet.write(0, 0, "PDF Extraction Summary", formats["title"])
+    worksheet.write(0, 0, "Financial Document Extraction Summary", formats["title"])
     worksheet.write(
         1,
         0,
@@ -525,7 +525,7 @@ def _write_summary_sheet(
             batch_metadata.get("generated_at")
             or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         ),
-        ("Total Source PDFs", len(unique_processed_files | unique_error_files)),
+        ("Total Source Files", len(unique_processed_files | unique_error_files)),
         ("Estimate Records", estimate_records),
         ("Bank Statement Records", bank_statement_records),
         ("Successful Records", successful_estimates),
@@ -668,9 +668,9 @@ def generate_estimates_excel(
 
     workbook.set_properties(
         {
-            "title": "Extracted PDF Data",
-            "subject": "Automated estimate and bank statement PDF extraction",
-            "author": "Automated PDF Extraction System",
+            "title": "Extracted Financial Document Data",
+            "subject": "Automated estimate, bank statement, and financial image extraction",
+            "author": "Automated Financial Document Extraction System",
             "created": datetime.now(timezone.utc).replace(tzinfo=None),
         }
     )

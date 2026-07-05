@@ -1,13 +1,28 @@
 from io import BytesIO
+import mimetypes
 from pathlib import Path
+import shutil
 from statistics import mean
+import tempfile
 from time import perf_counter
 from typing import Any
+from uuid import uuid4
 
 import fitz
 from PIL import Image, ImageFilter, ImageOps
 
 from app.config import get_settings
+
+
+PDF_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif"}
+PDF_IMAGE_CONTENT_TYPE_SUFFIXES = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/tiff": ".tif",
+    "image/bmp": ".bmp",
+    "image/gif": ".gif",
+}
 
 
 def _configure_tesseract() -> None:
@@ -79,14 +94,14 @@ def _file_size_mb(file_path: str) -> float:
     return Path(file_path).stat().st_size / (1024 * 1024)
 
 
-def _file_error(file_path: str) -> str | None:
+def _file_error(file_path: str, source_label: str = "PDF") -> str | None:
     path = Path(file_path)
     if not path.exists():
-        return f"PDF file not found: {file_path}"
+        return f"{source_label} file not found: {file_path}"
     if not path.is_file():
-        return f"PDF path is not a file: {file_path}"
+        return f"{source_label} path is not a file: {file_path}"
     if path.stat().st_size == 0:
-        return f"PDF file is empty: {file_path}"
+        return f"{source_label} file is empty: {file_path}"
     return None
 
 
@@ -246,6 +261,69 @@ def process_with_tesseract_ocr(file_path: str) -> dict:
         return {"error": f"Tesseract OCR processing failed: {exc}"}
 
 
+def process_image_with_tesseract_ocr(file_path: str) -> dict:
+    if error := _file_error(file_path, "Image"):
+        return {"error": error}
+
+    settings = get_settings()
+    status = settings.tesseract_status()
+    if not status["configured"]:
+        return {
+            "error": "Tesseract OCR is not configured correctly. "
+            + " ".join(status["issues"])
+        }
+
+    try:
+        import pytesseract
+
+        started_at = perf_counter()
+        _configure_tesseract()
+        with Image.open(file_path) as image:
+            corrected = ImageOps.exif_transpose(image)
+            processed_image = _preprocess_image(corrected)
+            width, height = processed_image.size
+            longest_side = max(width, height)
+            shortest_side = min(width, height)
+            scale_factor = 1.0
+            if shortest_side < 1400:
+                scale_factor = max(scale_factor, 1400 / max(shortest_side, 1))
+            if longest_side * scale_factor > 3400:
+                scale_factor = 3400 / longest_side
+            if scale_factor > 1.05:
+                processed_image = processed_image.resize(
+                    (
+                        max(1, round(width * scale_factor)),
+                        max(1, round(height * scale_factor)),
+                    ),
+                    Image.Resampling.LANCZOS,
+                )
+            data = pytesseract.image_to_data(
+                processed_image,
+                lang=settings.tesseract_lang,
+                config=_tesseract_config(),
+                output_type=pytesseract.Output.DICT,
+                timeout=settings.ocr_timeout_seconds,
+            )
+
+        text = _extract_text_from_tesseract_data(data)
+        if not text:
+            return {"error": "Tesseract OCR completed but no text was detected."}
+
+        confidence = _average_confidence(data)
+        return {
+            "text": text,
+            "tables": _tables_from_text_lines(text),
+            "confidence": confidence,
+            "page_count": 1,
+            "extraction_method": "tesseract_image_ocr",
+            "processing_time_ms": round((perf_counter() - started_at) * 1000),
+            "file_size_mb": round(_file_size_mb(file_path), 3),
+            "issues": [],
+        }
+    except Exception as exc:
+        return {"error": f"Tesseract image OCR processing failed: {exc}"}
+
+
 def _requests_session():
     import requests
     from requests.adapters import HTTPAdapter
@@ -275,8 +353,144 @@ def _ocr_space_error_message(payload: dict[str, Any]) -> str:
     return str(error_message or "Unknown error")
 
 
-def process_with_ocr_space_api(file_path: str) -> dict:
-    if error := _file_error(file_path):
+def _ocr_space_filetype(file_path: str, source_type: str) -> str:
+    if source_type == "pdf":
+        return "PDF"
+
+    suffix = Path(file_path).suffix.lower()
+    return {
+        ".jpg": "JPG",
+        ".jpeg": "JPG",
+        ".png": "PNG",
+        ".gif": "GIF",
+        ".bmp": "BMP",
+        ".tif": "TIF",
+        ".tiff": "TIF",
+    }.get(suffix, "")
+
+
+def _content_type_for_upload(file_path: str, source_type: str) -> str:
+    if source_type == "pdf":
+        return "application/pdf"
+    return mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+
+
+def _prepare_image_for_ocr_space(file_path: str) -> Path:
+    source_path = Path(file_path)
+    with Image.open(source_path) as image:
+        corrected = ImageOps.exif_transpose(image)
+        grayscale = ImageOps.grayscale(corrected)
+        contrasted = ImageOps.autocontrast(grayscale)
+        sharpened = contrasted.filter(ImageFilter.SHARPEN)
+
+        width, height = sharpened.size
+        longest_side = max(width, height)
+        shortest_side = min(width, height)
+        scale_factor = 1.0
+        if shortest_side < 1200:
+            scale_factor = max(scale_factor, 1200 / max(shortest_side, 1))
+        if longest_side * scale_factor > 2800:
+            scale_factor = 2800 / longest_side
+        if scale_factor > 1.05 or scale_factor < 0.95:
+            sharpened = sharpened.resize(
+                (
+                    max(1, round(width * scale_factor)),
+                    max(1, round(height * scale_factor)),
+                ),
+                Image.Resampling.LANCZOS,
+            )
+
+        prepared = sharpened.convert("RGB")
+
+    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
+    temp_path = Path(temp_file.name)
+    temp_file.close()
+    prepared.save(temp_path, format="JPEG", quality=92, optimize=True)
+    return temp_path
+
+
+def _word_text(word: dict[str, Any]) -> str:
+    return str(word.get("WordText") or word.get("wordText") or "").strip()
+
+
+def _word_left(word: dict[str, Any]) -> int:
+    try:
+        return int(float(word.get("Left") or word.get("left") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _word_width(word: dict[str, Any]) -> int:
+    try:
+        return int(float(word.get("Width") or word.get("width") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _reconstruct_overlay_line(words: list[dict[str, Any]]) -> str:
+    ordered_words = sorted(words, key=_word_left)
+    if not ordered_words:
+        return ""
+
+    parts: list[str] = []
+    previous_right: int | None = None
+    char_widths: list[float] = []
+    for word in ordered_words:
+        text = _word_text(word)
+        width = _word_width(word)
+        if text and width > 0:
+            char_widths.append(width / max(len(text), 1))
+
+    average_char_width = mean(char_widths) if char_widths else 8.0
+    for word in ordered_words:
+        text = _word_text(word)
+        if not text:
+            continue
+        left = _word_left(word)
+        if previous_right is not None:
+            gap = max(left - previous_right, 0)
+            spaces = max(1, min(10, round(gap / max(average_char_width, 1))))
+            parts.append(" " * spaces)
+        parts.append(text)
+        previous_right = left + _word_width(word)
+    return "".join(parts).strip()
+
+
+def _overlay_text(result: dict[str, Any]) -> str:
+    overlay = result.get("TextOverlay") or result.get("textOverlay") or {}
+    lines = overlay.get("Lines") or overlay.get("lines") or []
+    reconstructed_lines: list[str] = []
+    for line in lines:
+        words = line.get("Words") or line.get("words") or []
+        text = _reconstruct_overlay_line(words)
+        if text:
+            reconstructed_lines.append(text)
+    return "\n".join(reconstructed_lines).strip()
+
+
+def _tables_from_text_lines(text: str) -> list[list[list[str]]]:
+    rows: list[list[str]] = []
+    for line in text.splitlines():
+        if "|" in line:
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if cells and all(set(cell.replace(" ", "")) <= {"-"} for cell in cells):
+                continue
+        else:
+            cells = [cell.strip() for cell in re_split_columns(line)]
+        if len(cells) >= 2:
+            rows.append(cells)
+    return [rows] if rows else []
+
+
+def re_split_columns(line: str) -> list[str]:
+    import re
+
+    return re.split(r"\s{2,}|\t+", line.strip())
+
+
+def _process_with_ocr_space_api(file_path: str, *, source_type: str) -> dict:
+    source_label = "PDF" if source_type == "pdf" else "Image"
+    if error := _file_error(file_path, source_label):
         return {"error": error}
 
     settings = get_settings()
@@ -292,9 +506,21 @@ def process_with_ocr_space_api(file_path: str) -> dict:
     except ImportError:
         return {"error": "requests is required for OCR.Space. Install backend requirements first."}
 
-    file_path_obj = Path(file_path)
-    file_size_mb = _file_size_mb(file_path)
+    original_file_path_obj = Path(file_path)
+    upload_path_obj = original_file_path_obj
+    prepared_upload_path: Path | None = None
+
+    try:
+        if source_type == "image":
+            prepared_upload_path = _prepare_image_for_ocr_space(file_path)
+            upload_path_obj = prepared_upload_path
+    except Exception as exc:
+        return {"error": f"Image preprocessing failed before OCR.Space upload: {exc}"}
+
+    file_size_mb = _file_size_mb(str(upload_path_obj))
     if file_size_mb > settings.ocr_space_max_file_mb:
+        if prepared_upload_path:
+            prepared_upload_path.unlink(missing_ok=True)
         return {
             "error": (
                 f"OCR.Space skipped because file size is {file_size_mb:.2f} MB, "
@@ -302,10 +528,21 @@ def process_with_ocr_space_api(file_path: str) -> dict:
             )
         }
 
+    ocr_filetype = _ocr_space_filetype(str(upload_path_obj), source_type)
+    if source_type == "image" and not ocr_filetype:
+        if prepared_upload_path:
+            prepared_upload_path.unlink(missing_ok=True)
+        return {
+            "error": (
+                "OCR.Space image upload supports JPG, PNG, GIF, BMP, TIF, and TIFF files. "
+                f"Received: {original_file_path_obj.suffix or 'no extension'}."
+            )
+        }
+
     data = {
         "language": settings.ocr_space_language,
-        "isOverlayRequired": "false",
-        "filetype": "PDF",
+        "isOverlayRequired": "true" if source_type == "image" else "false",
+        "filetype": ocr_filetype,
         "detectOrientation": str(settings.ocr_space_detect_orientation).lower(),
         "scale": str(settings.ocr_space_scale).lower(),
         "isTable": str(settings.ocr_space_is_table).lower(),
@@ -314,16 +551,16 @@ def process_with_ocr_space_api(file_path: str) -> dict:
 
     try:
         started_at = perf_counter()
-        with file_path_obj.open("rb") as pdf_file:
+        with upload_path_obj.open("rb") as source_file:
             response = session.post(
                 settings.ocr_space_endpoint,
                 headers={"apikey": settings.ocr_space_api_key or ""},
                 data=data,
                 files={
                     "file": (
-                        file_path_obj.name,
-                        pdf_file,
-                        "application/pdf",
+                        upload_path_obj.name,
+                        source_file,
+                        _content_type_for_upload(str(upload_path_obj), source_type),
                     )
                 },
                 timeout=settings.ocr_space_timeout_seconds,
@@ -332,6 +569,9 @@ def process_with_ocr_space_api(file_path: str) -> dict:
         payload = response.json()
     except Exception as exc:
         return {"error": f"OCR.Space request failed: {exc}"}
+    finally:
+        if prepared_upload_path:
+            prepared_upload_path.unlink(missing_ok=True)
 
     if payload.get("IsErroredOnProcessing"):
         return {"error": f"OCR.Space processing failed: {_ocr_space_error_message(payload)}"}
@@ -342,6 +582,9 @@ def process_with_ocr_space_api(file_path: str) -> dict:
 
     for index, result in enumerate(parsed_results, start=1):
         text = (result.get("ParsedText") or "").strip()
+        overlay_text = _overlay_text(result)
+        if source_type == "image" and overlay_text and len(overlay_text) >= len(text) * 0.7:
+            text = overlay_text
         if text:
             page_texts.append(text)
         error_message = result.get("ErrorMessage") or result.get("ErrorDetails")
@@ -359,6 +602,8 @@ def process_with_ocr_space_api(file_path: str) -> dict:
     if page_errors:
         issues.append("OCR.Space page warnings: " + "; ".join(page_errors))
 
+    tables = _tables_from_text_lines(combined_text) if source_type == "image" else []
+
     api_processing_time = payload.get("ProcessingTimeInMilliseconds")
     try:
         processing_time_ms = int(api_processing_time)
@@ -367,12 +612,324 @@ def process_with_ocr_space_api(file_path: str) -> dict:
 
     return {
         "text": combined_text,
-        "tables": [],
+        "tables": tables,
         "confidence": None,
-        "page_count": len(parsed_results) or _pdf_page_count(file_path),
+        "page_count": len(parsed_results)
+        or (_pdf_page_count(file_path) if source_type == "pdf" else 1),
         "extraction_method": f"ocr_space_engine_{settings.ocr_space_engine}",
         "processing_time_ms": processing_time_ms,
-        "file_size_mb": round(file_size_mb, 3),
+        "file_size_mb": round(_file_size_mb(file_path), 3),
+        "ocr_upload_file_size_mb": round(file_size_mb, 3),
+        "issues": issues,
+    }
+
+
+def process_with_ocr_space_api(file_path: str) -> dict:
+    return _process_with_ocr_space_api(file_path, source_type="pdf")
+
+
+def process_image_with_ocr_space_api(file_path: str) -> dict:
+    result = _process_with_ocr_space_api(file_path, source_type="image")
+    if result.get("error"):
+        return result
+    return _annotate_success(
+        result,
+        "OCR.Space",
+        [
+            {
+                "provider": "OCR.Space",
+                "success": True,
+                "error": None,
+                "quality_score": None,
+                "quality_issue": None,
+                "processing_time_ms": result.get("processing_time_ms"),
+            }
+        ],
+    )
+
+
+def _image_provider_plan(file_path: str) -> list[str]:
+    settings = get_settings()
+    provider = settings.ocr_provider.lower().strip()
+    if provider == "tesseract":
+        return ["tesseract"]
+    if provider == "ocr_space":
+        return ["ocr_space", "tesseract"]
+    return ["tesseract", "ocr_space"]
+
+
+def _run_image_provider(provider: str, file_path: str) -> tuple[str, dict]:
+    if provider == "ocr_space":
+        return "OCR.Space", process_image_with_ocr_space_api(file_path)
+    return "Tesseract", process_image_with_tesseract_ocr(file_path)
+
+
+def process_image_with_best_ocr(file_path: str) -> dict:
+    if error := _file_error(file_path, "Image"):
+        return {"error": error}
+
+    settings = get_settings()
+    provider = settings.ocr_provider.lower().strip()
+    attempts: list[dict] = []
+    successes: list[dict] = []
+
+    if provider not in {"auto", "ocr_space", "tesseract"}:
+        return {
+            "error": "Unsupported OCR_PROVIDER. Use auto, ocr_space, or tesseract."
+        }
+
+    for provider_key in _image_provider_plan(file_path):
+        provider_name, result = _run_image_provider(provider_key, file_path)
+        attempt = {
+            "provider": provider_name,
+            "success": not bool(result.get("error")),
+            "error": result.get("error"),
+            "quality_score": None,
+            "quality_issue": None,
+            "processing_time_ms": result.get("processing_time_ms"),
+        }
+
+        if result.get("error"):
+            attempts.append(attempt)
+            continue
+
+        result = _annotate_success(result, provider_name, attempts + [attempt])
+        attempt["quality_score"] = result.get("quality_score")
+        attempt["quality_issue"] = result.get("quality_issue")
+        attempts.append(attempt)
+        successes.append(result)
+
+        if not result.get("quality_issue"):
+            result["ocr_attempts"] = attempts
+            return result
+
+        if not settings.ocr_run_secondary_on_low_quality:
+            result.setdefault("issues", []).append(result["quality_issue"])
+            result["ocr_attempts"] = attempts
+            return result
+
+    if successes:
+        best_result = max(successes, key=lambda result: result.get("quality_score") or 0)
+        if best_result.get("quality_issue"):
+            best_result.setdefault("issues", []).append(best_result["quality_issue"])
+        best_result["ocr_attempts"] = attempts
+        return best_result
+
+    return {
+        "error": "All image OCR providers failed. "
+        + " ".join(
+            f"{attempt['provider']}: {attempt.get('error', 'unknown error')}"
+            for attempt in attempts
+        ),
+        "attempts": attempts,
+    }
+
+
+def _embedded_file_count(document: fitz.Document) -> int:
+    try:
+        return int(document.embfile_count())
+    except Exception:
+        return 0
+
+
+def _embedded_file_names(info: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for key in ("filename", "ufilename", "name", "desc"):
+        value = info.get(key)
+        if value:
+            names.append(str(value))
+    return names
+
+
+def _image_suffix_from_embedded_info(info: dict[str, Any]) -> str | None:
+    for name in _embedded_file_names(info):
+        suffix = Path(name).suffix.lower()
+        if suffix in PDF_IMAGE_EXTENSIONS:
+            return suffix
+
+    content_type = str(
+        info.get("type") or info.get("mime") or info.get("content_type") or ""
+    ).lower()
+    return PDF_IMAGE_CONTENT_TYPE_SUFFIXES.get(content_type)
+
+
+def _image_extension(ext: str | None) -> str:
+    normalized = (ext or "png").lower().lstrip(".")
+    if normalized == "jpeg":
+        normalized = "jpg"
+    if f".{normalized}" not in PDF_IMAGE_EXTENSIONS:
+        return "png"
+    return normalized
+
+
+def _write_candidate_image(temp_dir: Path, stem: str, ext: str, image_bytes: bytes) -> Path:
+    safe_stem = "".join(char if char.isalnum() or char in {"_", "-"} else "_" for char in stem)
+    path = temp_dir / f"{safe_stem}.{_image_extension(ext)}"
+    path.write_bytes(image_bytes)
+    return path
+
+
+def _image_is_large_enough(width: int, height: int, coverage: float) -> bool:
+    settings = get_settings()
+    min_dimension = settings.pdf_image_ocr_min_dimension_px
+    return (
+        width >= min_dimension
+        and height >= min_dimension
+    ) or coverage >= settings.pdf_image_ocr_min_coverage
+
+
+def _extract_pdf_image_candidates(file_path: str, temp_dir: Path) -> list[tuple[str, Path]]:
+    settings = get_settings()
+    max_images = max(settings.pdf_image_ocr_max_images, 1)
+    candidates: list[tuple[str, Path]] = []
+    seen_xrefs: set[int] = set()
+
+    with fitz.open(file_path) as document:
+        for index in range(_embedded_file_count(document)):
+            if len(candidates) >= max_images:
+                break
+            try:
+                info = document.embfile_info(index) or {}
+                suffix = _image_suffix_from_embedded_info(info)
+                if not suffix:
+                    continue
+                image_bytes = document.embfile_get(index)
+            except Exception:
+                continue
+            if not image_bytes:
+                continue
+            path = _write_candidate_image(
+                temp_dir,
+                f"embedded_file_{index + 1}",
+                suffix,
+                image_bytes,
+            )
+            candidates.append((f"embedded file {index + 1}", path))
+
+        for page_number, page in enumerate(document, start=1):
+            if len(candidates) >= max_images:
+                break
+            page_area = max(float(page.rect.get_area()), 1.0)
+            for image_info in page.get_images(full=True):
+                if len(candidates) >= max_images:
+                    break
+                try:
+                    xref = int(image_info[0])
+                except (TypeError, ValueError):
+                    continue
+                if xref in seen_xrefs:
+                    continue
+                seen_xrefs.add(xref)
+
+                try:
+                    rects = page.get_image_rects(xref) or []
+                except Exception:
+                    rects = []
+                visible_area = sum(float(rect.get_area()) for rect in rects)
+                coverage = visible_area / page_area if visible_area else 0.0
+                try:
+                    width = int(image_info[2])
+                    height = int(image_info[3])
+                except (IndexError, TypeError, ValueError):
+                    width = 0
+                    height = 0
+                if not _image_is_large_enough(width, height, coverage):
+                    continue
+
+                try:
+                    extracted = document.extract_image(xref)
+                except Exception:
+                    continue
+                image_bytes = extracted.get("image")
+                if not image_bytes:
+                    continue
+                path = _write_candidate_image(
+                    temp_dir,
+                    f"page_{page_number}_image_{xref}",
+                    str(extracted.get("ext") or "png"),
+                    image_bytes,
+                )
+                candidates.append((f"page {page_number} image", path))
+
+    return candidates
+
+
+def _create_pdf_image_ocr_temp_dir() -> Path:
+    base_dir = get_settings().upload_dir / "pdf_image_ocr"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = base_dir / uuid4().hex
+    temp_dir.mkdir()
+    return temp_dir
+
+
+def process_pdf_embedded_images_with_best_ocr(file_path: str) -> dict:
+    if error := _file_error(file_path):
+        return {"error": error}
+
+    started_at = perf_counter()
+    successes: list[tuple[str, dict]] = []
+    failures: list[str] = []
+    temp_dir: Path | None = None
+
+    try:
+        temp_dir = _create_pdf_image_ocr_temp_dir()
+        candidates = _extract_pdf_image_candidates(file_path, temp_dir)
+        if not candidates:
+            return {"error": "No OCR-suitable embedded or page images were found in the PDF."}
+
+        for label, image_path in candidates:
+            result = process_image_with_best_ocr(str(image_path))
+            if result.get("error"):
+                failures.append(f"{label}: {result['error']}")
+                continue
+            successes.append((label, result))
+    finally:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    if not successes:
+        return {
+            "error": "All extracted PDF image OCR attempts failed. " + " ".join(failures),
+            "attempts": failures,
+        }
+
+    text_parts = [result.get("text") or "" for _, result in successes]
+    tables = [
+        table
+        for _, result in successes
+        for table in result.get("tables") or []
+    ]
+    confidence_values: list[float] = []
+    for _, result in successes:
+        confidence = result.get("confidence")
+        if confidence is None:
+            continue
+        try:
+            confidence_values.append(float(confidence))
+        except (TypeError, ValueError):
+            continue
+
+    issues = []
+    if failures:
+        issues.append("Some PDF image OCR candidates failed: " + "; ".join(failures))
+
+    return {
+        "text": "\n\n".join(text for text in text_parts if text).strip(),
+        "tables": tables,
+        "confidence": round(mean(confidence_values), 2) if confidence_values else None,
+        "page_count": len(successes),
+        "extraction_method": "pdf_embedded_image_ocr",
+        "processing_time_ms": round((perf_counter() - started_at) * 1000),
+        "file_size_mb": round(_file_size_mb(file_path), 3),
+        "image_candidates": [
+            {
+                "source": label,
+                "provider": result.get("ocr_provider"),
+                "quality_score": result.get("quality_score"),
+                "quality_issue": result.get("quality_issue"),
+            }
+            for label, result in successes
+        ],
         "issues": issues,
     }
 

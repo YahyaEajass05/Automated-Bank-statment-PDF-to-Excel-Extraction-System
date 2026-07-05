@@ -9,7 +9,7 @@ settings = get_settings()
 
 app = FastAPI(
     title="Automated Estimate to Excel Extraction System",
-    description="Upload estimate PDFs and receive a normalized Excel workbook.",
+    description="Upload estimate PDFs or financial images and receive a normalized Excel workbook.",
     version="1.0.0",
 )
 
@@ -44,6 +44,7 @@ def api_root() -> dict:
         "service": "Automated Estimate to Excel Extraction System",
         "health": "/health",
         "upload_endpoint": "/api/estimates/upload",
+        "image_upload_endpoint": "/api/estimates/images/upload",
         "api_status": "/api/estimates/status",
         "ocr_status": "/api/estimates/ocr/status",
         "docs": "/docs",

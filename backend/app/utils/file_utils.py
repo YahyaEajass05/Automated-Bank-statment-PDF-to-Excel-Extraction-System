@@ -3,6 +3,7 @@ from time import sleep
 from uuid import uuid4
 
 from fastapi import UploadFile
+from PIL import Image, UnidentifiedImageError
 
 
 async def save_upload_file(
@@ -40,6 +41,20 @@ def has_pdf_signature(path: Path) -> bool:
             return file_obj.read(5) == b"%PDF-"
     except OSError:
         return False
+
+
+def image_metadata(path: Path) -> dict:
+    try:
+        with Image.open(path) as image:
+            image.verify()
+            return {
+                "format": image.format,
+                "width": image.width,
+                "height": image.height,
+                "mode": image.mode,
+            }
+    except (OSError, UnidentifiedImageError) as exc:
+        raise ValueError(f"The uploaded file is not a valid image: {exc}") from exc
 
 
 def cleanup_files(paths: list[Path], attempts: int = 5, delay_seconds: float = 0.2) -> list[Path]:

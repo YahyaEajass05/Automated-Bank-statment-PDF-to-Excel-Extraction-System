@@ -7,6 +7,10 @@ export type ServiceStatus = {
     max_upload_file_mb?: number;
     max_upload_batch_mb?: number;
     max_upload_files?: number;
+    pdf_enable_image_ocr_fallback?: boolean;
+    pdf_image_ocr_min_coverage?: number;
+    pdf_image_ocr_min_dimension_px?: number;
+    pdf_image_ocr_max_images?: number;
     mongodb_configured?: boolean;
   };
   ocr?: {
@@ -245,6 +249,38 @@ export async function uploadEstimatePdfs(files: File[]) {
   files.forEach((file) => formData.append("files", file));
 
   const response = await fetch(`${API_BASE_URL}/api/estimates/upload`, {
+    method: "POST",
+    body: formData,
+  });
+
+  if (!response.ok) {
+    throw new Error(await extractErrorMessage(response));
+  }
+
+  return uploadResultFromResponse(response, await response.blob());
+}
+
+export async function uploadSingleFinancialImage(file: File) {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  const response = await fetch(`${API_BASE_URL}/api/estimates/images/single`, {
+    method: "POST",
+    body: formData,
+  });
+
+  if (!response.ok) {
+    throw new Error(await extractErrorMessage(response));
+  }
+
+  return uploadResultFromResponse(response, await response.blob());
+}
+
+export async function uploadFinancialImages(files: File[]) {
+  const formData = new FormData();
+  files.forEach((file) => formData.append("files", file));
+
+  const response = await fetch(`${API_BASE_URL}/api/estimates/images/upload`, {
     method: "POST",
     body: formData,
   });

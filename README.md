@@ -18,6 +18,7 @@ Full-stack automation system for extracting structured data from bank statement,
 - MongoDB persistence for extraction batch metadata, records, validation status, and generated workbook files.
 - Extraction History page with MongoDB lookup, record preview, source files, workbook metadata, and saved workbook download.
 - OCR provider selection with OCR.Space and local Tesseract fallback.
+- Image-in-PDF extraction for invoice screenshots placed on PDF pages or attached as embedded image files.
 - Source-grounded extraction: extracted names, account details, descriptions, references, dates, and amounts come from the uploaded PDF text or tables.
 - Backend validation for required fields, duplicate rows, totals, statement balance consistency, and workbook quality checks.
 
@@ -123,6 +124,36 @@ Behavior:
 5. Browser downloads the workbook automatically.
 6. MongoDB history refreshes when persistence is available.
 
+### Image PDF Extraction
+
+URL:
+
+```text
+http://localhost:3000/image-pdfs
+```
+
+Behavior:
+
+1. Drag/drop one or more PDFs that contain invoice images, scans, or embedded image attachments.
+2. Extraction starts automatically.
+3. Backend evaluates selectable text, rendered-page OCR, and direct embedded-image OCR.
+4. Browser downloads the generated workbook automatically.
+5. Batch ID lookup can recover the saved workbook when MongoDB persistence is available.
+
+### Raw Image Extraction
+
+URL:
+
+```text
+http://localhost:3000/images
+```
+
+Behavior:
+
+1. Drag/drop invoice or financial images such as JPG, PNG, TIFF, BMP, or GIF.
+2. OCR extraction starts automatically.
+3. Browser downloads the generated workbook automatically.
+
 ### Extraction History
 
 URL:
@@ -156,6 +187,8 @@ GET  /api/estimates/ocr/status
 GET  /api/estimates/db/status
 POST /api/estimates/single
 POST /api/estimates/upload
+POST /api/estimates/images/single
+POST /api/estimates/images/upload
 GET  /api/estimates/history
 GET  /api/estimates/history/{batch_id}
 GET  /api/estimates/history/{batch_id}/workbook
@@ -180,6 +213,8 @@ Field: files
 ```
 
 Accepts one or more PDFs and returns one combined Excel workbook.
+
+The `/image-pdfs` frontend page uses the same PDF endpoints. The backend decides when to use selectable text, rendered-page OCR, or direct embedded-image OCR.
 
 Useful response headers:
 
@@ -260,16 +295,17 @@ The backend performs the following pipeline:
 2. Save each upload temporarily with a UUID filename.
 3. Verify PDF signature.
 4. Validate page count and encryption status with PyMuPDF.
-5. Analyze selectable text quality.
-6. Use PyMuPDF and pdfplumber for text-based PDFs.
-7. Use OCR.Space or Tesseract for scanned or low-quality PDFs.
-8. Detect document type: bank statement, estimate, quotation, or finance estimate.
-9. Map extracted text and tables into a normalized record structure.
-10. Validate required fields, row quality, totals, duplicate rows, and balance checks.
-11. Generate a dynamic Excel workbook.
-12. Save batch metadata and workbook to MongoDB/GridFS when configured.
-13. Return the workbook to the frontend.
-14. Clean temporary upload/output files after the response.
+5. Analyze selectable text quality, page image coverage, and embedded image attachments.
+6. Use PyMuPDF and pdfplumber for strong text-based PDFs.
+7. Use OCR.Space or Tesseract for scanned, low-quality, or image-heavy PDFs.
+8. When a selectable-text PDF still produces weak records, OCR the rendered page and OCR large embedded/page images, then keep the strongest structured result.
+9. Detect document type: bank statement, estimate, quotation, or finance estimate.
+10. Map extracted text and tables into a normalized record structure.
+11. Validate required fields, row quality, totals, duplicate rows, and balance checks.
+12. Generate a dynamic Excel workbook.
+13. Save batch metadata and workbook to MongoDB/GridFS when configured.
+14. Return the workbook to the frontend.
+15. Clean temporary upload/output files after the response.
 
 ## Source-Grounded Extraction
 
@@ -478,6 +514,10 @@ http://localhost:3000
 | `PDF_MIN_SELECTABLE_TEXT_CHARS` | Minimum text characters for text extraction |
 | `PDF_MIN_TEXT_QUALITY_SCORE` | Minimum score before OCR fallback |
 | `PDF_TABLE_EXTRACTION_MAX_PAGES` | Maximum pages for table extraction, `0` means all |
+| `PDF_ENABLE_IMAGE_OCR_FALLBACK` | Run OCR fallback when PDFs contain meaningful image content |
+| `PDF_IMAGE_OCR_MIN_COVERAGE` | Minimum page-area coverage for page images treated as OCR-worthy |
+| `PDF_IMAGE_OCR_MIN_DIMENSION_PX` | Minimum width and height for direct embedded/page image OCR |
+| `PDF_IMAGE_OCR_MAX_IMAGES` | Maximum embedded/page images to OCR per PDF fallback |
 | `VALIDATION_AMOUNT_ABS_TOLERANCE` | Absolute amount tolerance |
 | `VALIDATION_AMOUNT_RELATIVE_TOLERANCE` | Relative amount tolerance |
 | `VALIDATION_REQUIRE_LINE_ITEMS` | Require extracted rows |

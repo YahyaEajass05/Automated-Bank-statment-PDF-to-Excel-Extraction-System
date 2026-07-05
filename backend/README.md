@@ -1,14 +1,15 @@
 # Automated Estimate to Excel Extraction Backend
 
-FastAPI backend for uploading estimate, quotation, and bank statement PDFs, extracting structured data, validating totals, and returning an Excel workbook.
+FastAPI backend for uploading estimate, quotation, bank statement PDFs, and financial images, extracting structured data, validating totals, and returning an Excel workbook.
 
 ## Tech Stack
 
 - FastAPI and Python
 - PyMuPDF for PDF text checks and text extraction
 - pdfplumber for table extraction from text-based PDFs
-- OCR.Space API for scanned or image-based PDFs
+- OCR.Space API for scanned PDFs and financial image OCR
 - Tesseract OCR as a local fallback OCR engine
+- Direct image OCR for invoice screenshots placed on PDF pages or attached as embedded image files
 - XlsxWriter for Excel workbook generation
 - OpenPyXL included for future Excel template editing
 
@@ -34,6 +35,10 @@ PDF_MIN_SELECTABLE_TEXT_CHARS=80
 PDF_MIN_TEXT_CHARS_PER_PAGE=20
 PDF_MIN_TEXT_QUALITY_SCORE=45
 PDF_TABLE_EXTRACTION_MAX_PAGES=0
+PDF_ENABLE_IMAGE_OCR_FALLBACK=true
+PDF_IMAGE_OCR_MIN_COVERAGE=0.20
+PDF_IMAGE_OCR_MIN_DIMENSION_PX=600
+PDF_IMAGE_OCR_MAX_IMAGES=6
 VALIDATION_AMOUNT_ABS_TOLERANCE=0.02
 VALIDATION_AMOUNT_RELATIVE_TOLERANCE=0.005
 VALIDATION_REQUIRE_LINE_ITEMS=true
@@ -135,6 +140,24 @@ Filename: extracted_estimates.xlsx
 
 The endpoint validates filename, content type, PDF signature, per-file size, batch size, page count, encryption status, and PDF readability before extraction. Synchronous PDF/OCR work is executed through FastAPI's threadpool so the API event loop stays responsive during long OCR batches.
 
+### Upload financial images
+
+```text
+POST /api/estimates/images/upload
+Content-Type: multipart/form-data
+Field: files
+```
+
+For a single image:
+
+```text
+POST /api/estimates/images/single
+Content-Type: multipart/form-data
+Field: file
+```
+
+Accepts JPG, JPEG, PNG, TIF, TIFF, BMP, and GIF invoice or financial document images. The backend validates file metadata, size limits, and real image readability with Pillow, sends the image to OCR.Space, maps the parsed text into the same financial document model, and returns an Excel workbook.
+
 Useful response headers:
 
 - `X-Estimate-Uploaded-Files`
@@ -162,21 +185,37 @@ Bank statement fields are also written when detected: statement period start and
 
 ## Processing Flow
 
+### PDF flow
+
 1. Validate that every upload is a PDF.
 2. Enforce configured upload limits.
 3. Save each file with a UUID-based temporary filename.
 4. Verify the saved file has a valid PDF signature.
 5. Use PyMuPDF to validate that the PDF opens, has pages, and is not encrypted.
-6. Analyze selectable text quality using sampled pages, amount signals, word count, digit count, and image count.
+6. Analyze selectable text quality, page image coverage, embedded image attachments, and OCR-suitable image candidates.
 7. For high-quality text PDFs, extract sorted text with PyMuPDF and tables with pdfplumber.
 8. Assign one backend batch ID for the whole request.
 9. For scanned, image-based, poor-quality text, or failed text extraction, run OCR.Space first when configured, then fall back to local Tesseract OCR.
-10. Normalize the extracted data into one document structure per successfully processed PDF.
-11. Detect estimate-style documents versus bank statements, then validate required fields, calculations, duplicate rows, and duplicate estimate numbers across the batch.
-12. Preserve per-file failures in the Processing Errors sheet instead of stopping the whole batch.
-13. Generate one Excel workbook using XlsxWriter, including the batch ID and processing duration in the Summary sheet.
-14. If MongoDB is configured, save the extraction batch document and workbook binary.
-15. Remove temporary uploads and remove the generated workbook after the response is sent.
+10. If a selectable-text PDF still produces weak records and has meaningful image content, OCR rendered pages and direct embedded/page images, then keep the strongest structured result.
+11. Normalize the extracted data into one document structure per successfully processed PDF.
+12. Detect estimate-style documents versus bank statements, then validate required fields, calculations, duplicate rows, and duplicate estimate numbers across the batch.
+13. Preserve per-file failures in the Processing Errors sheet instead of stopping the whole batch.
+14. Generate one Excel workbook using XlsxWriter, including the batch ID and processing duration in the Summary sheet.
+15. If MongoDB is configured, save the extraction batch document and workbook binary.
+16. Remove temporary uploads and remove the generated workbook after the response is sent.
+
+### Image flow
+
+1. Validate that every upload is a supported image type.
+2. Enforce configured upload limits.
+3. Save each image with a UUID-based temporary filename.
+4. Verify that Pillow can open and validate the saved image.
+5. Send the image to OCR.Space with the matching file type and content type.
+6. Normalize OCR text into the same estimate, invoice, and bank statement data structure used by PDF extraction.
+7. Validate required fields, line items, totals, and duplicate document numbers.
+8. Generate the same Excel workbook format, including per-file processing errors.
+9. If MongoDB is configured, save the extraction batch document and workbook binary.
+10. Remove temporary uploads and remove the generated workbook after the response is sent.
 
 ## MongoDB Persistence
 
@@ -208,6 +247,10 @@ Useful PDF settings:
 - `PDF_MIN_TEXT_CHARS_PER_PAGE`: per-page text threshold used with the global minimum.
 - `PDF_MIN_TEXT_QUALITY_SCORE`: quality score required for text extraction. Lower scores route to OCR.
 - `PDF_TABLE_EXTRACTION_MAX_PAGES`: maximum pages to scan for tables. Use `0` for all pages.
+- `PDF_ENABLE_IMAGE_OCR_FALLBACK`: enables rendered-page and direct embedded-image OCR for image-heavy PDFs.
+- `PDF_IMAGE_OCR_MIN_COVERAGE`: minimum visible page area ratio before a page image is treated as OCR-worthy.
+- `PDF_IMAGE_OCR_MIN_DIMENSION_PX`: minimum image dimensions for direct page-image OCR.
+- `PDF_IMAGE_OCR_MAX_IMAGES`: cap for embedded/page images OCRed from one PDF.
 
 ## OCR.Space
 

@@ -27,6 +27,18 @@ class Settings(BaseSettings):
     pdf_table_extraction_max_pages: int = Field(
         default=0, alias="PDF_TABLE_EXTRACTION_MAX_PAGES"
     )
+    pdf_enable_image_ocr_fallback: bool = Field(
+        default=True, alias="PDF_ENABLE_IMAGE_OCR_FALLBACK"
+    )
+    pdf_image_ocr_min_coverage: float = Field(
+        default=0.20, alias="PDF_IMAGE_OCR_MIN_COVERAGE"
+    )
+    pdf_image_ocr_min_dimension_px: int = Field(
+        default=600, alias="PDF_IMAGE_OCR_MIN_DIMENSION_PX"
+    )
+    pdf_image_ocr_max_images: int = Field(
+        default=6, alias="PDF_IMAGE_OCR_MAX_IMAGES"
+    )
     validation_amount_abs_tolerance: float = Field(
         default=0.02, alias="VALIDATION_AMOUNT_ABS_TOLERANCE"
     )
@@ -38,6 +50,9 @@ class Settings(BaseSettings):
     )
     validation_allow_negative_discount: bool = Field(
         default=False, alias="VALIDATION_ALLOW_NEGATIVE_DISCOUNT"
+    )
+    validation_require_estimate_metadata: bool = Field(
+        default=False, alias="VALIDATION_REQUIRE_ESTIMATE_METADATA"
     )
     ocr_provider: str = Field(default="ocr_space", alias="OCR_PROVIDER")
     tesseract_cmd: str | None = Field(default=None, alias="TESSERACT_CMD")
@@ -90,8 +105,18 @@ class Settings(BaseSettings):
             return None
         command_path = Path(self.tesseract_cmd)
         if command_path.is_absolute():
-            return command_path
-        return BASE_DIR / command_path
+            resolved_path = command_path
+        else:
+            resolved_path = BASE_DIR / command_path
+
+        if resolved_path.is_dir():
+            windows_executable = resolved_path / "tesseract.exe"
+            if windows_executable.exists():
+                return windows_executable
+            unix_executable = resolved_path / "tesseract"
+            if unix_executable.exists():
+                return unix_executable
+        return resolved_path
 
     def tesseract_status(self) -> dict[str, Any]:
         issues: list[str] = []
@@ -201,17 +226,29 @@ class Settings(BaseSettings):
             "max_upload_files": self.max_upload_files,
             "max_upload_file_mb": self.max_upload_file_mb,
             "max_upload_batch_mb": self.max_upload_batch_mb,
-            "allowed_file_types": ["application/pdf"],
+            "allowed_file_types": [
+                "application/pdf",
+                "image/jpeg",
+                "image/png",
+                "image/tiff",
+                "image/bmp",
+                "image/gif",
+            ],
             "output_format": "xlsx",
             "pdf_text_sample_pages": self.pdf_text_sample_pages,
             "pdf_min_selectable_text_chars": self.pdf_min_selectable_text_chars,
             "pdf_min_text_chars_per_page": self.pdf_min_text_chars_per_page,
             "pdf_min_text_quality_score": self.pdf_min_text_quality_score,
             "pdf_table_extraction_max_pages": self.pdf_table_extraction_max_pages,
+            "pdf_enable_image_ocr_fallback": self.pdf_enable_image_ocr_fallback,
+            "pdf_image_ocr_min_coverage": self.pdf_image_ocr_min_coverage,
+            "pdf_image_ocr_min_dimension_px": self.pdf_image_ocr_min_dimension_px,
+            "pdf_image_ocr_max_images": self.pdf_image_ocr_max_images,
             "validation_amount_abs_tolerance": self.validation_amount_abs_tolerance,
             "validation_amount_relative_tolerance": self.validation_amount_relative_tolerance,
             "validation_require_line_items": self.validation_require_line_items,
             "validation_allow_negative_discount": self.validation_allow_negative_discount,
+            "validation_require_estimate_metadata": self.validation_require_estimate_metadata,
             "mongodb_configured": bool(self.mongodb_uri and self.mongodb_uri.strip()),
         }
 

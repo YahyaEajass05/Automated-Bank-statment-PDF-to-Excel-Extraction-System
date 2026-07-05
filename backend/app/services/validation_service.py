@@ -7,8 +7,6 @@ from app.config import get_settings
 
 
 IMPORTANT_FIELDS = {
-    "estimate_no": "Estimate number is missing.",
-    "estimate_date": "Estimate date is missing.",
     "supplier_name": "Supplier/company name is missing.",
     "grand_total": "Grand total is missing.",
 }
@@ -105,6 +103,13 @@ def _validate_required_fields(estimate: dict, issues: list[str]) -> None:
         if _has_value(currency) and not re.fullmatch(r"[A-Z]{3}", str(currency).strip().upper()):
             _add_issue(issues, f"Currency code is invalid: {currency}.")
         return
+
+    settings = get_settings()
+    if settings.validation_require_estimate_metadata:
+        if not _has_value(estimate.get("estimate_no")):
+            _add_issue(issues, "Estimate number is missing.")
+        if not _has_value(estimate.get("estimate_date")):
+            _add_issue(issues, "Estimate date is missing.")
 
     for field_name, message in IMPORTANT_FIELDS.items():
         if not _has_value(estimate.get(field_name)):

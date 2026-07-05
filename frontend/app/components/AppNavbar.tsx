@@ -6,6 +6,8 @@ import { usePathname } from "next/navigation";
 const NAV_ITEMS = [
   { href: "/", label: "Single" },
   { href: "/batch", label: "Batch" },
+  { href: "/image-pdfs", label: "Image PDFs" },
+  { href: "/images", label: "Images" },
   { href: "/history", label: "History" },
 ];
 
@@ -31,7 +33,7 @@ export function AppNavbar() {
               Extraction System
             </span>
             <span className="block truncate text-xs text-slate-500">
-              PDF to Excel
+              PDF and Image to Excel
             </span>
           </span>
         </Link>

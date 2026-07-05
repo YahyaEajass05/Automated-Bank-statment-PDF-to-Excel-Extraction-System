@@ -8,6 +8,21 @@ from app.config import get_settings
 EstimateDict = dict[str, Any]
 
 ESTIMATE_NUMBER_LABELS = [
+    "invoice no",
+    "invoice number",
+    "invoice #",
+    "invoice ref",
+    "invoice reference",
+    "tax invoice no",
+    "tax invoice number",
+    "bill no",
+    "bill number",
+    "bill #",
+    "receipt no",
+    "receipt number",
+    "receipt #",
+    "document no",
+    "document number",
     "estimate no",
     "estimate number",
     "estimate #",
@@ -39,6 +54,13 @@ ESTIMATE_NUMBER_LABELS = [
     "ref no",
 ]
 DATE_LABELS = [
+    "invoice date",
+    "tax invoice date",
+    "bill date",
+    "billing date",
+    "receipt date",
+    "document date",
+    "due date",
     "estimate date",
     "quotation date",
     "quote date",
@@ -58,10 +80,14 @@ DATE_LABELS = [
 SUPPLIER_LABELS = [
     "supplier",
     "supplier name",
+    "merchant",
+    "merchant name",
     "company",
     "company name",
     "vendor",
     "seller",
+    "issuer",
+    "issuer name",
     "lender",
     "lender name",
     "from",
@@ -80,8 +106,12 @@ CUSTOMER_LABELS = [
     "account holder name",
     "beneficiary",
     "beneficiary name",
+    "invoice to",
     "bill to",
     "billed to",
+    "sold to",
+    "buyer",
+    "buyer name",
     "ship to",
     "to",
 ]
@@ -140,6 +170,10 @@ ADDITIONAL_CHARGE_LABELS = [
 GRAND_TOTAL_LABELS = [
     "grand total",
     "total amount",
+    "invoice total",
+    "total invoice amount",
+    "bill total",
+    "receipt total",
     "amount due",
     "balance due",
     "total due",
@@ -148,6 +182,8 @@ GRAND_TOTAL_LABELS = [
     "total payable",
     "payable amount",
     "amount payable",
+    "amount paid",
+    "paid amount",
     "net payable",
     "estimated total",
     "estimated grand total",
@@ -394,8 +430,8 @@ def _label_regex(labels: list[str]) -> str:
 def _extract_labeled_text(text: str, labels: list[str]) -> str | None:
     label_pattern = _label_regex(labels)
     patterns = [
-        rf"(?im)^\s*(?:{label_pattern})\s*(?:#|no\.?|number)?\s*[:\-]?\s*(.+?)\s*$",
-        rf"(?i)\b(?:{label_pattern})\s*(?:#|no\.?|number)?\s*[:\-]\s*([^\n\r]+)",
+        rf"(?im)^\s*(?:{label_pattern})\s*(?:#|no\.?|number)?\s*[:.+\-]?\s*(.+?)\s*$",
+        rf"(?i)\b(?:{label_pattern})\s*(?:#|no\.?|number)?\s*[:.+\-]\s*([^\n\r]+)",
     ]
     for pattern in patterns:
         match = re.search(pattern, text)
@@ -411,7 +447,7 @@ def _extract_labeled_segment_text(text: str, labels: list[str]) -> str | None:
     for line in _line_candidates(text):
         for segment in re.split(r"\s+\|\s+|\s{3,}", line):
             match = re.match(
-                rf"(?i)^\s*(?:{label_pattern})\s*[:\-]\s*(.+?)\s*$",
+                rf"(?i)^\s*(?:{label_pattern})\s*[:.+\-]\s*(.+?)\s*$",
                 segment.strip(),
             )
             if not match:
@@ -473,8 +509,8 @@ def _extract_labeled_amount(text: str, labels: list[str]) -> float | None:
 
     label_pattern = _label_regex(labels)
     patterns = [
-        rf"(?im)^\s*(?:{label_pattern})\s*[:\-]?\s*([A-Z]{{3}}|\$|Rs\.?|LKR|USD|EUR|GBP)?\s*([-()]?[0-9O][0-9O,. \t]*\)?)\s*$",
-        rf"(?i)\b(?:{label_pattern})\s*[:\-]?\s*([A-Z]{{3}}|\$|Rs\.?|LKR|USD|EUR|GBP)?\s*([-()]?[0-9O][0-9O,. \t]*\)?)",
+        rf"(?im)^\s*(?:{label_pattern})\s*[:.+\-]?\s*([A-Z]{{3}}|\$|Rs\.?|LKR|USD|EUR|GBP)?\s*([-()]?[0-9O][0-9O,. \t]*\)?)\s*$",
+        rf"(?i)\b(?:{label_pattern})\s*[:.+\-]?\s*([A-Z]{{3}}|\$|Rs\.?|LKR|USD|EUR|GBP)?\s*([-()]?[0-9O][0-9O,. \t]*\)?)",
     ]
     matches: list[tuple[str, str]] = []
     for pattern in patterns:
@@ -492,6 +528,12 @@ def _extract_labeled_amount_from_lines(text: str, labels: list[str]) -> float | 
     )
     for line in reversed(_line_candidates(text)):
         normalized_line = _normalize_label(line)
+        if (
+            "item code" in normalized_line
+            and "description" in normalized_line
+            and "total" in normalized_line
+        ):
+            continue
         matched_label = None
         for label in normalized_labels:
             if normalized_line == label or normalized_line.startswith(label + " "):
@@ -613,8 +655,14 @@ def _find_statement_header_mapping(rows: list[list[str]]) -> tuple[int | None, d
         headers = [cell.lower() for cell in row]
         date_idx = _strict_header_index(headers, ["date", "txn date", "transaction date", "posting date", "value date"])
         desc_idx = _strict_header_index(headers, ["description", "details", "particulars", "narration", "transaction"])
-        debit_idx = _strict_header_index(headers, ["debit", "withdrawal", "withdrawals", "paid out", "dr"])
-        credit_idx = _strict_header_index(headers, ["credit", "deposit", "deposits", "paid in", "cr"])
+        debit_idx = _strict_header_index(
+            headers,
+            ["debit", "withdrawal", "withdrawals", "paid out", "payment", "payments", "dr"],
+        )
+        credit_idx = _strict_header_index(
+            headers,
+            ["credit", "deposit", "deposits", "paid in", "receipt", "receipts", "cr"],
+        )
         balance_idx = _strict_header_index(headers, ["balance", "running balance", "available balance"])
         ref_idx = _strict_header_index(headers, ["reference", "ref", "cheque", "check", "transaction id"])
 
@@ -652,6 +700,9 @@ def _map_table_to_statement_transactions(tables: list) -> list[dict]:
             debit = _parse_number(_safe_cell(row, indexes.get("debit")))
             credit = _parse_number(_safe_cell(row, indexes.get("credit")))
             balance = _parse_number(_safe_cell(row, indexes.get("balance")))
+            normalized_description = _normalize_label(description or "")
+            if normalized_description in {"balance b f", "balance bf", "balance c f", "balance cf"}:
+                continue
             if not description and debit is None and credit is None and balance is None:
                 continue
             transactions.append(
@@ -849,7 +900,25 @@ def _map_table_to_items(tables: list) -> list[dict]:
 def _fallback_line_items_from_text(text: str) -> list[dict]:
     items: list[dict] = []
     amount_pattern = r"(?:[A-Z]{3}|[$]|Rs\.?)?\s*[-(]?[0-9O][0-9O,]*(?:[.][0-9O]{1,2})?\)?"
+    money_pattern = re.compile(
+        r"(?:LKR|USD|EUR|GBP|AUD|CAD|INR|AED|[$])\s*[-(]?[0-9O][0-9O,]*(?:[.][0-9O]{1,2})?\)?",
+        re.I,
+    )
     line_patterns = [
+        re.compile(
+            r"^(?:\d{1,4}|[A-Z]{1,4}[-/]?\d{1,4})\s+"
+            r"(?P<description>[A-Za-z][A-Za-z0-9 /.,()&+\-]{2,}?)\s+"
+            r"(?P<quantity>\d+(?:[.,]\d+)?)\s+"
+            rf"(?P<unit_price>{amount_pattern})\s+"
+            rf"(?P<line_total>{amount_pattern})$",
+            re.I,
+        ),
+        re.compile(
+            r"^(?:\d{1,4}|[A-Z]{1,4}[-/]?\d{1,4})\s+"
+            r"(?P<description>[A-Za-z][A-Za-z0-9 /.,()&+\-]{2,}?)\s+"
+            rf"(?P<line_total>{amount_pattern})$",
+            re.I,
+        ),
         re.compile(
             r"^(?P<description>[A-Za-z][A-Za-z0-9 /.,()&+\-]{2,}?)\s+"
             r"(?P<quantity>\d+(?:[.,]\d+)?)\s+"
@@ -872,8 +941,56 @@ def _fallback_line_items_from_text(text: str) -> list[dict]:
     ]
 
     for line in _line_candidates(text):
+        if re.search(r"\b(description|item|qty|quantity|unit price|rate|amount)\b", line, re.I):
+            continue
         if TOTAL_WORDS.search(line):
             continue
+
+        catalog_match = re.search(
+            r"\b(?P<code>[A-Z]{1,6}['’]?[A-Z]{0,4}[-/]?\d{2,5})\b",
+            line,
+            re.I,
+        )
+        money_matches = list(money_pattern.finditer(line))
+        if catalog_match and len(money_matches) >= 2:
+            prefix = line[catalog_match.end() : money_matches[0].start()]
+            quantity = None
+            quantity_match = re.search(
+                r"\b(?P<quantity>\d+(?:[.,]\d+)?)\s+(?:pcs|pos|sets|boxes|packs|kits?|lots?)\b",
+                prefix,
+                re.I,
+            )
+            if quantity_match:
+                quantity = _parse_number(quantity_match.group("quantity"))
+                description = prefix[: quantity_match.start()]
+            else:
+                description = prefix
+
+            money_values = [_parse_number(match.group(0)) for match in money_matches]
+            money_values = [value for value in money_values if value is not None]
+            if len(money_values) >= 2:
+                unit_price = money_values[0] if quantity is not None else None
+                line_total = money_values[-3] if len(money_values) >= 4 else money_values[-1]
+                if quantity is not None and unit_price is not None:
+                    expected_line_total = round(float(quantity) * float(unit_price), 2)
+                    actual_line_total = float(line_total)
+                    difference = abs(expected_line_total - actual_line_total)
+                    relative_base = max(abs(expected_line_total), abs(actual_line_total), 1)
+                    if difference / relative_base > get_settings().validation_amount_relative_tolerance:
+                        quantity = None
+                        unit_price = None
+                items.append(
+                    {
+                        "description": _clean_text(
+                            f"{catalog_match.group('code').upper()} {description}"
+                        ),
+                        "quantity": quantity,
+                        "unit_price": unit_price,
+                        "line_total": line_total,
+                    }
+                )
+                continue
+
         for pattern in line_patterns:
             match = pattern.search(line)
             if not match:
@@ -942,6 +1059,13 @@ def _looks_like_bank_statement(text: str, tables: list) -> bool:
         "available balance",
     ]
     if any(marker in normalized for marker in statement_markers):
+        return True
+    if (
+        "date" in normalized
+        and "particulars" in normalized
+        and "balance" in normalized
+        and ("payment" in normalized or "receipt" in normalized or "debit" in normalized or "credit" in normalized)
+    ):
         return True
 
     table_items = _map_table_to_statement_transactions(tables)
@@ -1012,29 +1136,36 @@ def _extract_supplier_name(text: str) -> str | None:
     labeled = _extract_labeled_text(text, SUPPLIER_LABELS)
     if labeled:
         return labeled
-    block = _extract_block_value(text, ["from", "supplier", "vendor"])
+    block = _extract_block_value(text, ["from", "supplier", "vendor", "merchant", "issuer"])
     if block:
         return block
 
     for line in _line_candidates(text)[:8]:
-        if _normalize_label(line).startswith(("estimate to", "quotation to", "quote to")):
+        if _normalize_label(line).startswith(
+            ("estimate to", "quotation to", "quote to", "invoice to", "bill to", "sold to")
+        ):
             continue
         if re.search(
-            r"\b(estimate|quotation|quote)\s+(?:no|number|#)\b|\b(issue|issued|valid)\s+date\b",
+            r"\b(estimate|quotation|quote|invoice|bill|receipt)\s+(?:no|number|#)\b|\b(issue|issued|valid|invoice|bill|receipt|due)\s+date\b",
             line,
             re.I,
         ):
             continue
-        if not re.search(r"\bestimate\b|\bquotation\b|\bquote\b", line, re.I):
+        if not re.search(r"\bestimate\b|\bquotation\b|\bquote\b|\binvoice\b|\bbill\b|\breceipt\b", line, re.I):
             continue
-        candidate = re.sub(r"\b(project\s+)?(estimate|quotation|quote)\b", " ", line, flags=re.I)
-        candidate = re.sub(r"(estimate|quotation|quote)$", " ", candidate, flags=re.I)
+        candidate = re.sub(
+            r"\b(project\s+)?(estimate|quotation|quote|tax\s+invoice|invoice|bill|receipt)\b",
+            " ",
+            line,
+            flags=re.I,
+        )
+        candidate = re.sub(r"(estimate|quotation|quote|invoice|bill|receipt)$", " ", candidate, flags=re.I)
         candidate = _clean_text(candidate)
         if candidate and len(candidate.split()) <= 6 and re.search(r"[A-Za-z]", candidate):
             return candidate
 
     for line in _line_candidates(text)[:8]:
-        if not re.search(r"\b(estimate|quotation|quote|invoice|date|no\.?|number)\b", line, re.I):
+        if not re.search(r"\b(estimate|quotation|quote|invoice|receipt|date|no\.?|number|total|amount)\b", line, re.I):
             return _clean_text(line)
     return None
 
@@ -1057,7 +1188,7 @@ def _extract_customer_from_tables(tables: list) -> str | None:
 
 def _extract_customer_from_estimate_to_section(text: str) -> str | None:
     lines = _line_candidates(text)
-    heading_patterns = ("estimate to", "quotation to", "quote to")
+    heading_patterns = ("estimate to", "quotation to", "quote to", "invoice to", "bill to", "sold to")
 
     for index, line in enumerate(lines):
         normalized = _normalize_label(line)
@@ -1065,7 +1196,7 @@ def _extract_customer_from_estimate_to_section(text: str) -> str | None:
             continue
 
         same_line = re.sub(
-            r"(?i)^(?:estimate|quotation|quote)\s+to\b[:\s-]*",
+            r"(?i)^(?:estimate|quotation|quote|invoice|bill|sold)\s+to\b[:\s-]*",
             "",
             line,
         ).strip()

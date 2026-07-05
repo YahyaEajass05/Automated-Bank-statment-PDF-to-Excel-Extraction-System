@@ -9,6 +9,7 @@ from app.config import get_settings
 
 
 AMOUNT_KEYWORDS = ("total", "subtotal", "tax", "vat", "gst", "discount", "amount", "price")
+IMAGE_ATTACHMENT_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif"}
 
 
 def _file_error(file_path: str) -> str | None:
@@ -62,6 +63,52 @@ def calculate_text_quality_score(text: str) -> int:
     score += 15 if stats["has_currency_or_amount"] else 0
     score += min(int(stats["line_count"]) * 2, 10)
     return min(score, 100)
+
+
+def _embedded_file_count(document: fitz.Document) -> int:
+    try:
+        return int(document.embfile_count())
+    except Exception:
+        return 0
+
+
+def _embedded_file_names(info: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for key in ("filename", "ufilename", "name", "desc"):
+        value = info.get(key)
+        if value:
+            names.append(str(value))
+    return names
+
+
+def _looks_like_embedded_image(info: dict[str, Any]) -> bool:
+    names = _embedded_file_names(info)
+    if any(Path(name).suffix.lower() in IMAGE_ATTACHMENT_EXTENSIONS for name in names):
+        return True
+
+    content_type = str(
+        info.get("type") or info.get("mime") or info.get("content_type") or ""
+    ).lower()
+    return content_type.startswith("image/")
+
+
+def _embedded_image_attachment_count(document: fitz.Document) -> int:
+    image_count = 0
+    for index in range(_embedded_file_count(document)):
+        try:
+            info = document.embfile_info(index) or {}
+        except Exception:
+            continue
+        if _looks_like_embedded_image(info):
+            image_count += 1
+    return image_count
+
+
+def _page_image_size(image_info: tuple[Any, ...]) -> tuple[int, int]:
+    try:
+        return int(image_info[2]), int(image_info[3])
+    except (IndexError, TypeError, ValueError):
+        return 0, 0
 
 
 def _quality_issue(text: str, page_count: int) -> str | None:
@@ -147,11 +194,46 @@ def analyze_pdf(file_path: str) -> dict[str, Any]:
     quality_score = calculate_text_quality_score(sampled_text)
     quality_issue = _quality_issue(sampled_text, page_count)
 
-    image_count = 0
+    page_image_count = 0
+    ocr_candidate_image_count = 0
+    max_page_image_coverage = 0.0
+    embedded_file_count = 0
+    embedded_image_count = 0
     with fitz.open(file_path) as document:
+        embedded_file_count = _embedded_file_count(document)
+        embedded_image_count = _embedded_image_attachment_count(document)
         for page_index in range(page_count):
             page = document.load_page(page_index)
-            image_count += len(page.get_images(full=True))
+            page_area = max(float(page.rect.get_area()), 1.0)
+            page_image_area = 0.0
+            page_images = page.get_images(full=True)
+            page_image_count += len(page_images)
+            for image_info in page_images:
+                xref = image_info[0]
+                try:
+                    rects = page.get_image_rects(xref) or []
+                except Exception:
+                    rects = []
+
+                visible_area = sum(float(rect.get_area()) for rect in rects)
+                page_image_area += visible_area
+                coverage = visible_area / page_area if visible_area else 0.0
+                width, height = _page_image_size(image_info)
+                large_by_dimensions = (
+                    width >= settings.pdf_image_ocr_min_dimension_px
+                    and height >= settings.pdf_image_ocr_min_dimension_px
+                )
+                large_by_coverage = coverage >= settings.pdf_image_ocr_min_coverage
+                if large_by_dimensions or large_by_coverage:
+                    ocr_candidate_image_count += 1
+
+            if page_image_area:
+                max_page_image_coverage = max(
+                    max_page_image_coverage,
+                    min(page_image_area / page_area, 1.0),
+                )
+
+    image_count = page_image_count + embedded_image_count
 
     return {
         **metadata,
@@ -163,7 +245,13 @@ def analyze_pdf(file_path: str) -> dict[str, Any]:
         "text_quality_issue": quality_issue,
         "has_selectable_text": quality_issue is None,
         "image_count": image_count,
-        "looks_scanned": not stats["char_count"] and image_count > 0,
+        "page_image_count": page_image_count,
+        "embedded_file_count": embedded_file_count,
+        "embedded_image_count": embedded_image_count,
+        "ocr_candidate_image_count": ocr_candidate_image_count + embedded_image_count,
+        "max_page_image_coverage": round(max_page_image_coverage, 4),
+        "looks_scanned": not stats["char_count"] and page_image_count > 0,
+        "has_image_content": image_count > 0,
     }
 
 
