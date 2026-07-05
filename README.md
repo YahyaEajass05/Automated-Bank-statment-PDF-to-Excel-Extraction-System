@@ -1,26 +1,134 @@
-# Automated Bank Statement PDF to Excel Extraction System
+# Automated Financial Document PDF to Excel Extraction System
 
-Full-stack automation system for extracting structured data from bank statement, estimate, quotation, and finance PDF documents into clean Excel workbooks. The application supports automatic single-file extraction, automatic batch extraction, MongoDB-backed extraction history, saved workbook recovery, OCR fallback for scanned PDFs, and source-grounded extraction rules.
+<p align="center">
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-backend-009688?style=for-the-badge&logo=fastapi&logoColor=white">
+  <img alt="Next.js" src="https://img.shields.io/badge/Next.js-16-000000?style=for-the-badge&logo=nextdotjs&logoColor=white">
+  <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=111111">
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-6-3178C6?style=for-the-badge&logo=typescript&logoColor=white">
+</p>
 
-## Key Features
+<p align="center">
+  <img alt="OCR" src="https://img.shields.io/badge/OCR-Tesseract%20%7C%20OCR.Space-7C3AED?style=for-the-badge">
+  <img alt="Excel" src="https://img.shields.io/badge/Excel-XLSX-217346?style=for-the-badge&logo=microsoftexcel&logoColor=white">
+  <img alt="MongoDB" src="https://img.shields.io/badge/MongoDB-optional-47A248?style=for-the-badge&logo=mongodb&logoColor=white">
+  <img alt="Status" src="https://img.shields.io/badge/status-active%20development-0F766E?style=for-the-badge">
+  <img alt="License" src="https://img.shields.io/badge/license-not%20specified-lightgrey?style=for-the-badge">
+</p>
 
-- Automatic single PDF extraction: drag/drop or choose a PDF and extraction starts immediately.
-- Automatic batch extraction: drag/drop or choose multiple PDFs and the batch runs immediately.
-- Automatic workbook download after successful single or batch extraction.
-- Bank statement extraction with transaction rows, debit/payment, credit/receipt, running balance, opening balance, closing balance, total debits, and total credits.
-- Estimate and quotation extraction with line items, quantities, prices, totals, tax, discount, charges, and validation checks.
-- Dynamic Excel workbook sheets:
-  - `Bank Statements` for bank statement rows.
-  - `Extracted Estimates` for estimate and quotation rows.
-  - `Statement Review` or `Needs Review` when validation issues exist.
-  - `Processing Errors` only when PDF processing fails.
-- Compact statement workbook output that removes optional blank columns.
-- MongoDB persistence for extraction batch metadata, records, validation status, and generated workbook files.
-- Extraction History page with MongoDB lookup, record preview, source files, workbook metadata, and saved workbook download.
-- OCR provider selection with OCR.Space and local Tesseract fallback.
-- Image-in-PDF extraction for invoice screenshots placed on PDF pages or attached as embedded image files.
-- Source-grounded extraction: extracted names, account details, descriptions, references, dates, and amounts come from the uploaded PDF text or tables.
-- Backend validation for required fields, duplicate rows, totals, statement balance consistency, and workbook quality checks.
+Full-stack extraction platform for converting bank statements, invoices, estimates, quotations, scanned PDFs, image-heavy PDFs, and raw financial images into clean Excel workbooks. The system combines PDF text extraction, table extraction, OCR fallback, source-grounded mapping, validation checks, workbook generation, and optional MongoDB/GridFS history.
+
+## Table of Contents
+
+- [Highlights](#highlights)
+- [Supported Inputs](#supported-inputs)
+- [Architecture](#architecture)
+- [Quick Start](#quick-start)
+- [Project Structure](#project-structure)
+- [Tech Stack](#tech-stack)
+- [Application Pages](#application-pages)
+- [Backend API](#backend-api)
+- [Workbook Output](#workbook-output)
+- [Extraction Behavior](#extraction-behavior)
+- [Source-Grounded Extraction](#source-grounded-extraction)
+- [Validation Rules](#validation-rules)
+- [MongoDB Persistence](#mongodb-persistence)
+- [OCR Support](#ocr-support)
+- [Local Setup](#local-setup)
+- [Environment Variables](#environment-variables)
+- [Quality Checks](#quality-checks)
+- [Deployment Notes](#deployment-notes)
+- [Known Limitations](#known-limitations)
+
+## Highlights
+
+| Capability | Details |
+| --- | --- |
+| PDF to Excel | Single and batch extraction for estimates, invoices, quotations, finance PDFs, and bank statements. |
+| Image PDF OCR | Handles scanned PDFs, invoice screenshots placed on PDF pages, and image files embedded as PDF attachments. |
+| Raw image OCR | Dedicated image workflow for JPG, PNG, TIFF, BMP, and GIF financial documents. |
+| Bank statements | Extracts transaction rows, debit/payment, credit/receipt, running balance, opening balance, closing balance, total debits, and total credits. |
+| Estimate-style documents | Extracts line items, quantities, prices, tax, discounts, charges, subtotals, and grand totals. |
+| OCR routing | Supports OCR.Space cloud OCR and local Tesseract fallback with quality-based provider selection. |
+| Candidate scoring | Compares selectable text, rendered-page OCR, and embedded-image OCR before keeping the strongest result. |
+| Excel output | Generates dynamic workbook sheets for successful records, review records, bank statements, and processing errors. |
+| Persistence | Stores batch metadata and workbook binaries in MongoDB/GridFS when configured. |
+| Validation | Flags missing required fields, duplicate rows, amount mismatches, and bank statement balance inconsistencies. |
+
+## Supported Inputs
+
+| Input type | Frontend page | Backend endpoint | Notes |
+| --- | --- | --- | --- |
+| Single PDF | `/` | `POST /api/estimates/single` | Best for one text-based or scanned document. |
+| Batch PDFs | `/batch` | `POST /api/estimates/upload` | Produces one consolidated workbook. |
+| Image-heavy PDFs | `/image-pdfs` | `POST /api/estimates/single` or `/upload` | Uses PDF image analysis, rendered OCR, and direct embedded-image OCR. |
+| Raw financial images | `/images` | `POST /api/estimates/images/single` or `/images/upload` | Supports JPG, JPEG, PNG, TIFF, BMP, and GIF. |
+| Saved batches | `/history` | `GET /api/estimates/history` | Requires MongoDB configuration. |
+
+## Architecture
+
+```text
+Browser / Next.js
+  |
+  | multipart upload
+  v
+FastAPI routes
+  |
+  +--> pdf_service.py
+  |      - PDF validation
+  |      - selectable text scoring
+  |      - image coverage and embedded attachment analysis
+  |      - pdfplumber table extraction
+  |
+  +--> ocr_service.py
+  |      - OCR.Space API
+  |      - local Tesseract OCR
+  |      - rendered-page OCR
+  |      - direct PDF page-image and embedded-image OCR
+  |
+  +--> extraction_mapper.py
+  |      - source-grounded field extraction
+  |      - line item and statement transaction mapping
+  |
+  +--> validation_service.py
+  |      - required-field checks
+  |      - amount and balance consistency checks
+  |
+  +--> excel_service.py
+  |      - dynamic XLSX workbook generation
+  |
+  +--> mongodb_service.py
+         - optional batch metadata persistence
+         - optional workbook storage in GridFS
+```
+
+## Quick Start
+
+Run the backend:
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+Run the frontend in a second terminal:
+
+```powershell
+cd frontend
+npm install
+Copy-Item .env.example .env.local
+npm run dev
+```
+
+Open the app:
+
+```text
+http://localhost:3000
+```
 
 ## Project Structure
 
@@ -40,6 +148,7 @@ Full-stack automation system for extracting structured data from bank statement,
 |   |   |   |-- pdf_service.py
 |   |   |   `-- validation_service.py
 |   |   |-- utils/
+|   |   |   `-- file_utils.py
 |   |   |-- config.py
 |   |   `-- main.py
 |   |-- uploads/
@@ -53,10 +162,11 @@ Full-stack automation system for extracting structured data from bank statement,
 |   |   |-- components/
 |   |   |   `-- AppNavbar.tsx
 |   |   |-- history/
+|   |   |-- image-pdfs/
+|   |   |-- images/
 |   |   |-- globals.css
 |   |   |-- layout.tsx
 |   |   `-- page.tsx
-|   |-- components/
 |   |-- lib/
 |   |   `-- api.ts
 |   |-- .env.example
@@ -599,14 +709,10 @@ npm run start
 
 - PDF layouts vary widely. The mapper supports common bank statement and estimate layouts, but unusual tables may need mapper enhancements.
 - OCR quality depends on scan resolution, rotation, contrast, and language data.
+- OCR.Space accuracy and availability depend on network access, API key validity, quota, and provider limits.
+- Tesseract accuracy depends on the installed executable, trained language data, and local image quality.
 - Bank statement debit/credit inference depends on visible running balance movement when columns are not clearly separated.
 - Source-grounded extraction intentionally leaves fields blank when the uploaded PDF does not contain the value.
-
-## Project Title
-
-```text
-Automated Bank Statement PDF to Excel Extraction System
-```
 
 ## License
 
