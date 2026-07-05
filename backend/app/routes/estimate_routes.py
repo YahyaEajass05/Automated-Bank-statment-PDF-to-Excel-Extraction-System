@@ -19,7 +19,6 @@ from app.services.ocr_service import (
     get_ocr_status,
     process_pdf_embedded_images_with_best_ocr,
     process_image_with_best_ocr,
-    process_image_with_ocr_space_api,
     process_with_best_ocr,
 )
 from app.services.mongodb_service import (
@@ -423,30 +422,6 @@ def _process_saved_image(file_path: Path, original_filename: str) -> dict:
     raw_estimate = map_ocr_to_estimate(ocr_result, original_filename)
     validated = validate_estimate(raw_estimate)
 
-    useful_local_result = bool(validated.get("items")) or validated.get("grand_total") is not None
-    needs_secondary_ocr = (
-        validated.get("status") == "needs_review"
-        and ocr_result.get("ocr_provider") == "Tesseract"
-        and not useful_local_result
-    )
-    if (
-        needs_secondary_ocr
-        and settings.ocr_run_secondary_on_low_quality
-        and get_ocr_status().get("providers", {}).get("ocr_space", {}).get("configured")
-    ):
-        secondary_ocr_result = process_image_with_ocr_space_api(str(file_path))
-        if not secondary_ocr_result.get("error"):
-            secondary_raw_estimate = map_ocr_to_estimate(
-                secondary_ocr_result,
-                original_filename,
-            )
-            secondary_validated = validate_estimate(secondary_raw_estimate)
-            current_issue_count = len(validated.get("issues") or [])
-            secondary_issue_count = len(secondary_validated.get("issues") or [])
-            if secondary_validated.get("status") == "success" or secondary_issue_count < current_issue_count:
-                validated = secondary_validated
-                ocr_result = secondary_ocr_result
-
     validated["page_count"] = 1
     validated["image_analysis"] = {
         "format": metadata.get("format"),
@@ -454,9 +429,13 @@ def _process_saved_image(file_path: Path, original_filename: str) -> dict:
         "height": metadata.get("height"),
         "mode": metadata.get("mode"),
         "file_size_mb": round(file_size_mb(file_path), 3),
-        "ocr_provider": ocr_result.get("ocr_provider") or "OCR.Space",
+        "ocr_provider": ocr_result.get("ocr_provider") or "unknown",
+        "confidence": ocr_result.get("confidence"),
         "quality_score": ocr_result.get("quality_score"),
         "quality_issue": ocr_result.get("quality_issue"),
+        "layout_line_count": ocr_result.get("layout_line_count"),
+        "table_count": len(ocr_result.get("tables") or []),
+        "ocr_attempts": ocr_result.get("ocr_attempts") or [],
     }
     return validated
 
@@ -863,6 +842,9 @@ def api_status() -> dict:
         "ocr": {
             "configured": ocr.get("configured"),
             "preferred_provider": ocr.get("preferred_provider"),
+            "providers": ocr.get("providers", {}),
+            "quality_thresholds": ocr.get("quality_thresholds", {}),
+            "auto_routing": ocr.get("auto_routing", {}),
             "issues": ocr.get("issues", []),
         },
         "mongodb": {

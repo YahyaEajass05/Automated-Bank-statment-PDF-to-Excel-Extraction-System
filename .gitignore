@@ -21,6 +21,7 @@ backend/**/*.log
 
 # Node / Next.js
 frontend/node_modules/
+backend/node_modules/
 frontend/.next/
 frontend/out/
 frontend/dist/
@@ -44,6 +45,9 @@ pnpm-debug.log*
 # Local binaries and sample/private documents
 Tesseract-OCR/
 test doc/
+backend/google-vision-key.json
+backend/*google*vision*.json
+backend/*service-account*.json
 *.xlsx
 *.xls
 *.pdf

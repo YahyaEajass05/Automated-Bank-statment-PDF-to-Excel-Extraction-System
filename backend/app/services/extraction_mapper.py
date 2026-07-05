@@ -375,6 +375,24 @@ def _parse_number(value: Any) -> float | None:
         return None
 
 
+def _parse_table_number(value: Any) -> float | None:
+    cleaned = _clean_text(value)
+    if not cleaned or not re.search(r"\d", cleaned):
+        return None
+
+    contains_letters = bool(re.search(r"[A-Za-z]", cleaned))
+    allowed_text = bool(
+        re.search(
+            r"\b(?:LKR|USD|EUR|GBP|AUD|CAD|INR|AED|Rs|pcs|pos|qty|units?|hours?|hrs?|sets?|boxes|packs?|lots?)\b",
+            cleaned,
+            re.I,
+        )
+    )
+    if contains_letters and not allowed_text:
+        return None
+    return _parse_number(cleaned)
+
+
 def _parse_date(value: Any) -> str | None:
     cleaned = _clean_text(value)
     if not cleaned:
@@ -810,7 +828,7 @@ def _fallback_statement_transactions_from_text(text: str) -> list[dict]:
 
 
 def _map_headerless_row(row: list[str]) -> dict | None:
-    numeric_cells = [(index, _parse_number(cell)) for index, cell in enumerate(row)]
+    numeric_cells = [(index, _parse_table_number(cell)) for index, cell in enumerate(row)]
     numeric_cells = [(index, value) for index, value in numeric_cells if value is not None]
     if len(numeric_cells) < 2:
         return None
@@ -886,15 +904,50 @@ def _map_table_to_items(tables: list) -> list[dict]:
             else:
                 item = {
                     "description": _safe_cell(row, header_indexes.get("description")),
-                    "quantity": _parse_number(_safe_cell(row, header_indexes.get("quantity"))),
-                    "unit_price": _parse_number(_safe_cell(row, header_indexes.get("unit_price"))),
-                    "line_total": _parse_number(_safe_cell(row, header_indexes.get("line_total"))),
+                    "quantity": _parse_table_number(_safe_cell(row, header_indexes.get("quantity"))),
+                    "unit_price": _parse_table_number(_safe_cell(row, header_indexes.get("unit_price"))),
+                    "line_total": _parse_table_number(_safe_cell(row, header_indexes.get("line_total"))),
                 }
 
             if item and (item.get("description") or item.get("line_total") is not None):
                 items.append(item)
 
     return _dedupe_items(items)
+
+
+def _complete_item_amounts(item: dict) -> dict:
+    if any(item.get(field) is not None for field in ("transaction_date", "debit", "credit", "balance")):
+        return item
+
+    quantity = item.get("quantity")
+    unit_price = item.get("unit_price")
+    line_total = item.get("line_total")
+
+    if line_total is None and quantity is not None and unit_price is not None:
+        line_total = round(float(quantity) * float(unit_price), 2)
+    if unit_price is None and quantity not in (None, 0, 0.0) and line_total is not None:
+        unit_price = round(float(line_total) / float(quantity), 2)
+    if quantity is None and unit_price not in (None, 0, 0.0) and line_total is not None:
+        inferred_quantity = round(float(line_total) / float(unit_price), 3)
+        if inferred_quantity > 0:
+            quantity = inferred_quantity
+    if quantity is None and unit_price is None and line_total is not None:
+        quantity = 1.0
+        unit_price = line_total
+
+    return {
+        **item,
+        "quantity": quantity,
+        "unit_price": unit_price,
+        "line_total": line_total,
+    }
+
+
+def _sum_line_totals(items: list[dict]) -> float | None:
+    values = [item.get("line_total") for item in items if item.get("line_total") is not None]
+    if not values:
+        return None
+    return round(sum(float(value) for value in values), 2)
 
 
 def _fallback_line_items_from_text(text: str) -> list[dict]:
@@ -1226,17 +1279,19 @@ def _normalize_items(items: list[dict]) -> list[dict]:
         if description and TOTAL_WORDS.fullmatch(description):
             continue
         normalized_items.append(
-            {
-                "transaction_date": _parse_date(item.get("transaction_date")),
-                "description": description,
-                "reference": _clean_text(item.get("reference")),
-                "debit": _parse_number(item.get("debit")),
-                "credit": _parse_number(item.get("credit")),
-                "balance": _parse_number(item.get("balance")),
-                "quantity": _parse_number(item.get("quantity")),
-                "unit_price": _parse_number(item.get("unit_price")),
-                "line_total": _parse_number(item.get("line_total")),
-            }
+            _complete_item_amounts(
+                {
+                    "transaction_date": _parse_date(item.get("transaction_date")),
+                    "description": description,
+                    "reference": _clean_text(item.get("reference")),
+                    "debit": _parse_number(item.get("debit")),
+                    "credit": _parse_number(item.get("credit")),
+                    "balance": _parse_number(item.get("balance")),
+                    "quantity": _parse_number(item.get("quantity")),
+                    "unit_price": _parse_number(item.get("unit_price")),
+                    "line_total": _parse_number(item.get("line_total")),
+                }
+            )
         )
     return _dedupe_items(normalized_items)
 
@@ -1392,4 +1447,17 @@ def normalize_estimate_data(raw_data: dict) -> EstimateDict:
     estimate["grand_total"] = _parse_number(raw_data.get("grand_total"))
     estimate["issues"] = _dedupe_issues(raw_data.get("issues") or [])
     estimate["items"] = _normalize_items(raw_data.get("items") or [])
+
+    if estimate["document_type"] != "bank_statement":
+        line_total_sum = _sum_line_totals(estimate["items"])
+        if estimate["subtotal"] is None and line_total_sum is not None:
+            estimate["subtotal"] = line_total_sum
+        if estimate["grand_total"] is None and estimate["subtotal"] is not None:
+            estimate["grand_total"] = round(
+                float(estimate["subtotal"])
+                + float(estimate["tax"] or 0)
+                + float(estimate["additional_charges"] or 0)
+                - float(estimate["discount"] or 0),
+                2,
+            )
     return estimate

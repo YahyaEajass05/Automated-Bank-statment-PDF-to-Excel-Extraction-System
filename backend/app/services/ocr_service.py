@@ -1,8 +1,9 @@
 from io import BytesIO
 import mimetypes
+import os
 from pathlib import Path
 import shutil
-from statistics import mean
+from statistics import mean, median
 import tempfile
 from time import perf_counter
 from typing import Any
@@ -31,6 +32,12 @@ def _configure_tesseract() -> None:
         import pytesseract
 
         pytesseract.pytesseract.tesseract_cmd = str(settings.resolved_tesseract_cmd)
+
+
+def _configure_google_vision_credentials() -> None:
+    credentials_file = get_settings().resolved_google_vision_credentials_file
+    if credentials_file:
+        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(credentials_file)
 
 
 def get_ocr_status() -> dict:
@@ -183,17 +190,25 @@ def _provider_plan(file_path: str) -> list[str]:
     if provider == "tesseract":
         return ["tesseract"]
     if provider == "ocr_space":
-        return ["ocr_space", "tesseract"]
+        return ["ocr_space", "google_vision", "tesseract"]
+    if provider == "google_vision":
+        return ["google_vision", "tesseract", "ocr_space"]
 
     prefer_local = (
         file_size_mb > settings.ocr_auto_local_above_mb
         or page_count > settings.ocr_auto_local_above_pages
         or file_size_mb > settings.ocr_space_max_file_mb
     )
-    return ["tesseract", "ocr_space"] if prefer_local else ["ocr_space", "tesseract"]
+    return (
+        ["tesseract", "google_vision", "ocr_space"]
+        if prefer_local
+        else ["google_vision", "ocr_space", "tesseract"]
+    )
 
 
 def _run_provider(provider: str, file_path: str) -> tuple[str, dict]:
+    if provider == "google_vision":
+        return "Google Vision", process_pdf_with_google_vision_ocr(file_path)
     if provider == "ocr_space":
         return "OCR.Space", process_with_ocr_space_api(file_path)
     return "Tesseract", process_with_tesseract_ocr(file_path)
@@ -488,6 +503,339 @@ def re_split_columns(line: str) -> list[str]:
     return re.split(r"\s{2,}|\t+", line.strip())
 
 
+def _google_vision_client():
+    _configure_google_vision_credentials()
+    from google.cloud import vision
+
+    return vision.ImageAnnotatorClient()
+
+
+def _google_vision_average_confidence(annotation: Any) -> float | None:
+    confidences: list[float] = []
+    for page in getattr(annotation, "pages", []) or []:
+        for block in getattr(page, "blocks", []) or []:
+            confidence = getattr(block, "confidence", None)
+            if confidence:
+                confidences.append(float(confidence) * 100)
+            for paragraph in getattr(block, "paragraphs", []) or []:
+                confidence = getattr(paragraph, "confidence", None)
+                if confidence:
+                    confidences.append(float(confidence) * 100)
+                for word in getattr(paragraph, "words", []) or []:
+                    confidence = getattr(word, "confidence", None)
+                    if confidence:
+                        confidences.append(float(confidence) * 100)
+    return round(mean(confidences), 2) if confidences else None
+
+
+def _google_vision_word_text(word: Any) -> str:
+    symbols = getattr(word, "symbols", []) or []
+    text = "".join(str(getattr(symbol, "text", "") or "") for symbol in symbols).strip()
+    return text
+
+
+def _google_vision_word_bounds(word: Any) -> tuple[int, int, int, int] | None:
+    bounding_box = getattr(word, "bounding_box", None)
+    vertices = getattr(bounding_box, "vertices", []) or []
+    if not vertices:
+        return None
+
+    xs = [int(getattr(vertex, "x", 0) or 0) for vertex in vertices]
+    ys = [int(getattr(vertex, "y", 0) or 0) for vertex in vertices]
+    if not xs or not ys:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _google_vision_layout_words(annotation: Any) -> list[dict[str, Any]]:
+    words: list[dict[str, Any]] = []
+    for page_index, page in enumerate(getattr(annotation, "pages", []) or [], start=1):
+        for block in getattr(page, "blocks", []) or []:
+            for paragraph in getattr(block, "paragraphs", []) or []:
+                for word in getattr(paragraph, "words", []) or []:
+                    text = _google_vision_word_text(word)
+                    bounds = _google_vision_word_bounds(word)
+                    if not text or not bounds:
+                        continue
+                    left, top, right, bottom = bounds
+                    width = max(right - left, 1)
+                    height = max(bottom - top, 1)
+                    words.append(
+                        {
+                            "page": page_index,
+                            "text": text,
+                            "left": left,
+                            "top": top,
+                            "right": right,
+                            "bottom": bottom,
+                            "center_y": top + (height / 2),
+                            "width": width,
+                            "height": height,
+                        }
+                    )
+    return words
+
+
+def _google_vision_group_rows(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not words:
+        return []
+
+    heights = [float(word["height"]) for word in words if word.get("height")]
+    row_tolerance = max(8.0, (median(heights) if heights else 12.0) * 0.65)
+    rows: list[dict[str, Any]] = []
+
+    for word in sorted(words, key=lambda value: (value["page"], value["center_y"], value["left"])):
+        matching_row = None
+        for row in rows:
+            if row["page"] != word["page"]:
+                continue
+            if abs(float(row["center_y"]) - float(word["center_y"])) <= row_tolerance:
+                matching_row = row
+                break
+
+        if matching_row is None:
+            rows.append(
+                {
+                    "page": word["page"],
+                    "center_y": word["center_y"],
+                    "top": word["top"],
+                    "count": 1,
+                    "words": [word],
+                }
+            )
+            continue
+
+        matching_row["words"].append(word)
+        count = int(matching_row["count"])
+        matching_row["center_y"] = (
+            (float(matching_row["center_y"]) * count) + float(word["center_y"])
+        ) / (count + 1)
+        matching_row["top"] = min(int(matching_row["top"]), int(word["top"]))
+        matching_row["count"] = count + 1
+
+    return sorted(rows, key=lambda value: (value["page"], value["top"], value["center_y"]))
+
+
+def _google_vision_render_row(row: dict[str, Any]) -> str:
+    words = sorted(row.get("words") or [], key=lambda value: value["left"])
+    if not words:
+        return ""
+
+    char_widths = [
+        float(word["width"]) / max(len(str(word["text"])), 1)
+        for word in words
+        if word.get("width") and word.get("text")
+    ]
+    average_char_width = max(median(char_widths) if char_widths else 8.0, 1.0)
+    parts: list[str] = []
+    previous_right: int | None = None
+
+    for word in words:
+        text = str(word["text"]).strip()
+        if not text:
+            continue
+        if previous_right is not None:
+            gap = max(int(word["left"]) - previous_right, 0)
+            spaces = max(1, min(18, round(gap / average_char_width)))
+            if gap > average_char_width * 2.2:
+                spaces = max(spaces, 2)
+            parts.append(" " * spaces)
+        parts.append(text)
+        previous_right = max(previous_right or 0, int(word["right"]))
+
+    return "".join(parts).strip()
+
+
+def _google_vision_layout_text(annotation: Any) -> str:
+    rows = _google_vision_group_rows(_google_vision_layout_words(annotation))
+    lines: list[str] = []
+    previous_page: int | None = None
+
+    for row in rows:
+        page = int(row["page"])
+        if previous_page is not None and page != previous_page and lines:
+            lines.append("")
+        line = _google_vision_render_row(row)
+        if line:
+            lines.append(line)
+        previous_page = page
+
+    return "\n".join(lines).strip()
+
+
+def _merge_google_vision_text(raw_text: str, layout_text: str) -> str:
+    raw_text = raw_text.strip()
+    layout_text = layout_text.strip()
+    if not raw_text:
+        return layout_text
+    if not layout_text:
+        return raw_text
+    if " ".join(raw_text.split()) == " ".join(layout_text.split()):
+        return raw_text
+    return f"{raw_text}\n\n{layout_text}"
+
+
+def _merge_ocr_tables(*table_groups: list[list[list[str]]]) -> list[list[list[str]]]:
+    merged: list[list[list[str]]] = []
+    seen_tables: set[tuple[tuple[str, ...], ...]] = set()
+
+    for tables in table_groups:
+        for table in tables or []:
+            rows = []
+            for row in table or []:
+                compact = [str(cell).strip() for cell in row if str(cell).strip()]
+                if len(compact) >= 2:
+                    rows.append(compact)
+            if not rows:
+                continue
+            key = tuple(tuple(row) for row in rows)
+            if key in seen_tables:
+                continue
+            seen_tables.add(key)
+            merged.append(rows)
+
+    return merged
+
+
+def _run_google_vision_document_text(client: Any, image_content: bytes) -> dict:
+    from google.cloud import vision
+
+    settings = get_settings()
+    image = vision.Image(content=image_content)
+    response = client.document_text_detection(
+        image=image,
+        timeout=settings.google_cloud_vision_timeout_seconds,
+    )
+
+    if response.error.message:
+        return {"error": response.error.message}
+
+    annotation = response.full_text_annotation
+    raw_text = (getattr(annotation, "text", "") or "").strip()
+    if not raw_text and response.text_annotations:
+        raw_text = (response.text_annotations[0].description or "").strip()
+
+    layout_text = _google_vision_layout_text(annotation)
+    text = _merge_google_vision_text(raw_text, layout_text)
+    if not text:
+        return {"error": "Google Vision OCR completed but no text was detected."}
+
+    return {
+        "text": text,
+        "tables": _merge_ocr_tables(
+            _tables_from_text_lines(layout_text),
+            _tables_from_text_lines(raw_text),
+        ),
+        "confidence": _google_vision_average_confidence(annotation),
+        "layout_line_count": len([line for line in layout_text.splitlines() if line.strip()]),
+    }
+
+
+def _google_vision_status_error(source_label: str = "Google Vision") -> str | None:
+    status = get_settings().google_vision_status()
+    if status["configured"]:
+        return None
+    return f"{source_label} is not configured correctly. " + " ".join(status["issues"])
+
+
+def process_image_with_google_vision_ocr(file_path: str) -> dict:
+    if error := _file_error(file_path, "Image"):
+        return {"error": error}
+    if error := _google_vision_status_error():
+        return {"error": error}
+
+    settings = get_settings()
+    file_size_mb = _file_size_mb(file_path)
+    if file_size_mb > settings.google_cloud_vision_max_image_mb:
+        return {
+            "error": (
+                f"Google Vision skipped because image size is {file_size_mb:.2f} MB, "
+                f"above configured limit {settings.google_cloud_vision_max_image_mb:.2f} MB."
+            )
+        }
+
+    try:
+        started_at = perf_counter()
+        client = _google_vision_client()
+        with Path(file_path).open("rb") as image_file:
+            result = _run_google_vision_document_text(client, image_file.read())
+        if result.get("error"):
+            return {"error": f"Google Vision OCR failed: {result['error']}"}
+
+        text = result["text"]
+        return {
+            "text": text,
+            "tables": result.get("tables") or _tables_from_text_lines(text),
+            "confidence": result.get("confidence"),
+            "page_count": 1,
+            "extraction_method": "google_vision_document_text",
+            "processing_time_ms": round((perf_counter() - started_at) * 1000),
+            "file_size_mb": round(file_size_mb, 3),
+            "layout_line_count": result.get("layout_line_count", 0),
+            "issues": [],
+        }
+    except Exception as exc:
+        return {"error": f"Google Vision image OCR processing failed: {exc}"}
+
+
+def process_pdf_with_google_vision_ocr(file_path: str) -> dict:
+    if error := _file_error(file_path):
+        return {"error": error}
+    if error := _google_vision_status_error():
+        return {"error": error}
+
+    settings = get_settings()
+    try:
+        started_at = perf_counter()
+        client = _google_vision_client()
+        matrix = fitz.Matrix(settings.ocr_dpi / 72, settings.ocr_dpi / 72)
+        page_texts: list[str] = []
+        page_tables: list[list[list[str]]] = []
+        confidence_values: list[float] = []
+        layout_line_count = 0
+        issues: list[str] = []
+
+        with fitz.open(file_path) as document:
+            page_count = document.page_count
+            for page_number, page in enumerate(document, start=1):
+                pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+                result = _run_google_vision_document_text(
+                    client,
+                    pixmap.tobytes("png"),
+                )
+                if result.get("error"):
+                    issues.append(f"Page {page_number}: {result['error']}")
+                    continue
+
+                page_texts.append(result["text"])
+                page_tables.extend(result.get("tables") or [])
+                layout_line_count += int(result.get("layout_line_count") or 0)
+                confidence = result.get("confidence")
+                if confidence is not None:
+                    confidence_values.append(float(confidence))
+
+        combined_text = "\n\n".join(text for text in page_texts if text).strip()
+        if not combined_text:
+            return {
+                "error": "Google Vision OCR completed but no text was detected. "
+                + "; ".join(issues)
+            }
+
+        return {
+            "text": combined_text,
+            "tables": page_tables or _tables_from_text_lines(combined_text),
+            "confidence": round(mean(confidence_values), 2) if confidence_values else None,
+            "page_count": page_count,
+            "extraction_method": "google_vision_pdf_rendered_pages",
+            "processing_time_ms": round((perf_counter() - started_at) * 1000),
+            "file_size_mb": round(_file_size_mb(file_path), 3),
+            "layout_line_count": layout_line_count,
+            "issues": issues,
+        }
+    except Exception as exc:
+        return {"error": f"Google Vision PDF OCR processing failed: {exc}"}
+
+
 def _process_with_ocr_space_api(file_path: str, *, source_type: str) -> dict:
     source_label = "PDF" if source_type == "pdf" else "Image"
     if error := _file_error(file_path, source_label):
@@ -652,13 +1000,19 @@ def _image_provider_plan(file_path: str) -> list[str]:
     settings = get_settings()
     provider = settings.ocr_provider.lower().strip()
     if provider == "tesseract":
+        if settings.ocr_run_secondary_on_low_quality:
+            return ["tesseract", "google_vision", "ocr_space"]
         return ["tesseract"]
     if provider == "ocr_space":
-        return ["ocr_space", "tesseract"]
-    return ["tesseract", "ocr_space"]
+        return ["ocr_space", "google_vision", "tesseract"]
+    if provider == "google_vision":
+        return ["google_vision", "tesseract", "ocr_space"]
+    return ["google_vision", "tesseract", "ocr_space"]
 
 
 def _run_image_provider(provider: str, file_path: str) -> tuple[str, dict]:
+    if provider == "google_vision":
+        return "Google Vision", process_image_with_google_vision_ocr(file_path)
     if provider == "ocr_space":
         return "OCR.Space", process_image_with_ocr_space_api(file_path)
     return "Tesseract", process_image_with_tesseract_ocr(file_path)
@@ -673,9 +1027,9 @@ def process_image_with_best_ocr(file_path: str) -> dict:
     attempts: list[dict] = []
     successes: list[dict] = []
 
-    if provider not in {"auto", "ocr_space", "tesseract"}:
+    if provider not in {"auto", "google_vision", "ocr_space", "tesseract"}:
         return {
-            "error": "Unsupported OCR_PROVIDER. Use auto, ocr_space, or tesseract."
+            "error": "Unsupported OCR_PROVIDER. Use auto, google_vision, ocr_space, or tesseract."
         }
 
     for provider_key in _image_provider_plan(file_path):
@@ -943,9 +1297,9 @@ def process_with_best_ocr(file_path: str) -> dict:
     attempts: list[dict] = []
     successes: list[dict] = []
 
-    if provider not in {"auto", "ocr_space", "tesseract"}:
+    if provider not in {"auto", "google_vision", "ocr_space", "tesseract"}:
         return {
-            "error": "Unsupported OCR_PROVIDER. Use auto, ocr_space, or tesseract."
+            "error": "Unsupported OCR_PROVIDER. Use auto, google_vision, ocr_space, or tesseract."
         }
 
     for provider_key in _provider_plan(file_path):

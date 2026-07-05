@@ -56,7 +56,7 @@ Main routes:
 - `/`: single estimate or bank statement PDF extraction.
 - `/batch`: batch PDF extraction.
 - `/image-pdfs`: PDFs where invoice content is inside page images, scans, or embedded image attachments.
-- `/images`: raw JPG, PNG, TIFF, BMP, or GIF financial image extraction.
+- `/images`: raw JPG, PNG, TIFF, BMP, or GIF financial image extraction through the configured OCR provider, including Google Vision.
 - `/history`: saved batch lookup and workbook recovery.
 
 Workflow:
@@ -83,3 +83,5 @@ POST /api/estimates/upload
 POST /api/estimates/images/single
 POST /api/estimates/images/upload
 ```
+
+For Google OCR image extraction, set the backend `OCR_PROVIDER` to `google_vision` or `auto` and configure Google Cloud Vision credentials in `backend/.env`.

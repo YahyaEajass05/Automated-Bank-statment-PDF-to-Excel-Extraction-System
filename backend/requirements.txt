@@ -11,3 +11,4 @@ pillow
 pytesseract
 requests
 pymongo
+google-cloud-vision

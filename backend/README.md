@@ -2,11 +2,18 @@
 
 FastAPI backend for uploading estimate, quotation, bank statement PDFs, and financial images, extracting structured data, validating totals, and returning an Excel workbook.
 
+<p align="center">
+  <img alt="Google Cloud" src="https://img.shields.io/badge/Google%20Cloud-integrated-4285F4?style=for-the-badge&logo=googlecloud&logoColor=white">
+  <img alt="Cloud Vision" src="https://img.shields.io/badge/Cloud%20Vision-OCR-4285F4?style=for-the-badge&logo=googlecloud&logoColor=white">
+  <img alt="OCR Providers" src="https://img.shields.io/badge/OCR-Google%20Vision%20%7C%20OCR.Space%20%7C%20Tesseract-7C3AED?style=for-the-badge">
+</p>
+
 ## Tech Stack
 
 - FastAPI and Python
 - PyMuPDF for PDF text checks and text extraction
 - pdfplumber for table extraction from text-based PDFs
+- Google Cloud Vision API for layout-aware image OCR
 - OCR.Space API for scanned PDFs and financial image OCR
 - Tesseract OCR as a local fallback OCR engine
 - Direct image OCR for invoice screenshots placed on PDF pages or attached as embedded image files
@@ -54,6 +61,9 @@ OCR_SPACE_IS_TABLE=true
 OCR_SPACE_TIMEOUT_SECONDS=120
 OCR_SPACE_MAX_FILE_MB=5
 OCR_SPACE_RETRY_COUNT=2
+GOOGLE_CLOUD_VISION_CREDENTIALS_FILE=
+GOOGLE_CLOUD_VISION_TIMEOUT_SECONDS=120
+GOOGLE_CLOUD_VISION_MAX_IMAGE_MB=20
 TESSERACT_CMD=
 TESSERACT_LANG=eng
 OCR_DPI=300
@@ -105,7 +115,7 @@ OCR configuration check:
 GET http://localhost:8000/api/estimates/ocr/status
 ```
 
-This endpoint returns OCR readiness information for OCR.Space and Tesseract without exposing the OCR.Space API key.
+This endpoint returns OCR readiness information for Google Vision, OCR.Space, and Tesseract without exposing API keys or credential contents.
 
 MongoDB configuration check:
 
@@ -156,7 +166,7 @@ Content-Type: multipart/form-data
 Field: file
 ```
 
-Accepts JPG, JPEG, PNG, TIF, TIFF, BMP, and GIF invoice or financial document images. The backend validates file metadata, size limits, and real image readability with Pillow, sends the image to OCR.Space, maps the parsed text into the same financial document model, and returns an Excel workbook.
+Accepts JPG, JPEG, PNG, TIF, TIFF, BMP, and GIF invoice or financial document images. The backend validates file metadata, size limits, and real image readability with Pillow, sends the image through the configured OCR provider, maps the parsed text into the same financial document model, and returns an Excel workbook.
 
 Useful response headers:
 
@@ -195,7 +205,7 @@ Bank statement fields are also written when detected: statement period start and
 6. Analyze selectable text quality, page image coverage, embedded image attachments, and OCR-suitable image candidates.
 7. For high-quality text PDFs, extract sorted text with PyMuPDF and tables with pdfplumber.
 8. Assign one backend batch ID for the whole request.
-9. For scanned, image-based, poor-quality text, or failed text extraction, run OCR.Space first when configured, then fall back to local Tesseract OCR.
+9. For scanned, image-based, poor-quality text, or failed text extraction, run Google Vision, OCR.Space, or local Tesseract based on provider configuration and fallback quality.
 10. If a selectable-text PDF still produces weak records and has meaningful image content, OCR rendered pages and direct embedded/page images, then keep the strongest structured result.
 11. Normalize the extracted data into one document structure per successfully processed PDF.
 12. Detect estimate-style documents versus bank statements, then validate required fields, calculations, duplicate rows, and duplicate estimate numbers across the batch.
@@ -210,7 +220,7 @@ Bank statement fields are also written when detected: statement period start and
 2. Enforce configured upload limits.
 3. Save each image with a UUID-based temporary filename.
 4. Verify that Pillow can open and validate the saved image.
-5. Send the image to OCR.Space with the matching file type and content type.
+5. Send the image through Google Vision, OCR.Space, or Tesseract based on `OCR_PROVIDER`.
 6. Normalize OCR text into the same estimate, invoice, and bank statement data structure used by PDF extraction.
 7. Validate required fields, line items, totals, and duplicate document numbers.
 8. Generate the same Excel workbook format, including per-file processing errors.
@@ -252,9 +262,28 @@ Useful PDF settings:
 - `PDF_IMAGE_OCR_MIN_DIMENSION_PX`: minimum image dimensions for direct page-image OCR.
 - `PDF_IMAGE_OCR_MAX_IMAGES`: cap for embedded/page images OCRed from one PDF.
 
+## Google Cloud Vision
+
+Google Cloud Vision can be used as the primary OCR provider for image uploads, scanned PDFs, image-heavy PDFs, and PDF image attachments.
+
+Recommended local settings:
+
+```env
+OCR_PROVIDER=google_vision
+GOOGLE_CLOUD_VISION_CREDENTIALS_FILE=google-vision-key.json
+GOOGLE_CLOUD_VISION_TIMEOUT_SECONDS=120
+GOOGLE_CLOUD_VISION_MAX_IMAGE_MB=20
+```
+
+`GOOGLE_CLOUD_VISION_CREDENTIALS_FILE` is resolved relative to the `backend/` directory when it is not an absolute path. If the variable is empty, `backend/google-vision-key.json` is auto-detected when present. You can also use Google Application Default Credentials with `GOOGLE_APPLICATION_CREDENTIALS`.
+
+Google Vision output is reconstructed from word bounding boxes before mapping. This preserves invoice-like columns for item description, quantity, unit price, line total, subtotal, and grand total, reducing blank Excel fields when raw OCR text collapses table spacing. In `auto` mode, Google Vision is prioritized for image uploads and OCR-friendly image PDF content, while OCR.Space and Tesseract remain available as fallback providers.
+
+Do not commit service-account JSON files. Local Google credential filenames are ignored by `.gitignore`.
+
 ## OCR.Space
 
-OCR.Space is used as the preferred OCR provider for small scanned and image-based PDFs when `OCR_PROVIDER=auto`. The backend sends PDFs to the official POST endpoint using a multipart `file` upload and sends the API key in the request header.
+OCR.Space can be used as a cloud OCR provider for small scanned and image-based PDFs. The backend sends PDFs to the official POST endpoint using a multipart `file` upload and sends the API key in the request header.
 
 Recommended OCR.Space defaults for estimates and quotations:
 
@@ -271,7 +300,7 @@ Useful OCR.Space settings:
 
 - `OCR_SPACE_MAX_FILE_MB`: local guardrail before sending a file to OCR.Space. Larger files fall back to Tesseract.
 - `OCR_SPACE_RETRY_COUNT`: retry count for transient API failures such as 429 or 5xx responses.
-- `OCR_PROVIDER`: use `auto`, `ocr_space`, or `tesseract`. `auto` chooses between OCR.Space and Tesseract based on file size, page count, provider readiness, and OCR quality.
+- `OCR_PROVIDER`: use `auto`, `google_vision`, `ocr_space`, or `tesseract`. `auto` chooses between configured providers based on file size, page count, provider readiness, and OCR quality.
 - `OCR_MIN_TEXT_CHARS`: minimum useful OCR text length before the second provider may be tried.
 - `OCR_RUN_SECONDARY_ON_LOW_QUALITY`: when enabled, the backend tries the second OCR provider if the first result is too short, has no numbers, or has low confidence.
 - `OCR_AUTO_LOCAL_ABOVE_PAGES`: in `auto` mode, PDFs above this page count start with Tesseract for speed and to avoid API limits.
@@ -341,11 +370,13 @@ The mapper normalizes text-based and OCR output into one estimate structure. It 
 - Multi-line blocks such as `Bill To` and `From`.
 - US and European number formats such as `1,234.56` and `1.234,56`.
 - Header-based item tables and simple headerless item rows.
+- Layout-aware Google Vision OCR table rows reconstructed from word coordinates.
+- Derived quantity, unit price, line total, subtotal, and grand total values when OCR provides enough related values but misses one column.
 - Header-based bank statement transaction tables with date, description, reference, debit, credit, and balance columns.
 - Text fallback item rows such as `Design Work 3 40.00 120.00`.
 - Deduplication of repeated line items and issue messages.
 
-Extraction is source-grounded: supplier names, customer names, transaction descriptions, references, dates, account details, and amounts are taken from the uploaded PDF text or PDF tables. The mapper may normalize dates and numbers for Excel, and it may calculate validation/check columns, but it must not invent business names, transaction descriptions, references, or account details that are not present in the source PDF.
+Extraction is source-grounded: supplier names, customer names, transaction descriptions, references, dates, account details, and source amounts are taken from the uploaded PDF text or PDF tables. The mapper may normalize dates and numbers for Excel, calculate validation/check columns, and derive related amount fields from extracted line values, but it must not invent business names, transaction descriptions, references, or account details that are not present in the source PDF.
 
 ## Limitations
 

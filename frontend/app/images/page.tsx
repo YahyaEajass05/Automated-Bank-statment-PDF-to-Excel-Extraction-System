@@ -53,6 +53,17 @@ function statusClass(state: HealthState) {
   }[state];
 }
 
+function providerLabel(provider?: string) {
+  return (
+    {
+      auto: "Google-first auto",
+      google_vision: "Google Vision",
+      ocr_space: "OCR.Space",
+      tesseract: "Tesseract",
+    }[provider || ""] || "checking"
+  );
+}
+
 function isSupportedImage(file: File) {
   const name = file.name.toLowerCase();
   return IMAGE_EXTENSIONS.some((extension) => name.endsWith(extension));
@@ -104,6 +115,13 @@ export default function ImageExtractionPage() {
   const maxFiles = serviceStatus?.limits?.max_upload_files ?? 25;
   const maxFileMb = serviceStatus?.limits?.max_upload_file_mb ?? 25;
   const maxBatchMb = serviceStatus?.limits?.max_upload_batch_mb ?? 150;
+  const googleVision = serviceStatus?.ocr?.providers?.google_vision;
+  const googleVisionState =
+    googleVision === undefined ? "checking" : googleVision.configured ? "ready" : "not ready";
+  const googleVisionCredential =
+    googleVision?.credentials_filename ||
+    (googleVision?.credentials_mode === "application_default_credentials" ? "ADC" : "");
+  const ocrProviderLabel = providerLabel(serviceStatus?.ocr?.preferred_provider);
   const files = useMemo(
     () => queuedImages.map((image) => image.file),
     [queuedImages],
@@ -341,11 +359,14 @@ export default function ImageExtractionPage() {
             </div>
             <div className="rounded-lg border border-slate-200 bg-white px-4 py-3 shadow-sm">
               <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                OCR.Space
+                Google Vision
               </p>
               <p className="mt-1 text-lg font-semibold">
-                {serviceStatus?.ocr?.configured ? "ready" : "not ready"}
+                {googleVisionState}
               </p>
+              {googleVisionCredential ? (
+                <p className="mt-1 truncate text-xs text-slate-500">{googleVisionCredential}</p>
+              ) : null}
             </div>
             <div className="rounded-lg border border-slate-200 bg-white px-4 py-3 shadow-sm">
               <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
@@ -530,13 +551,19 @@ export default function ImageExtractionPage() {
                 <p className="text-sm font-semibold capitalize text-slate-800">{state}</p>
                 <p className="mt-1 text-sm leading-6 text-slate-600">
                   {state === "idle"
-                    ? "Drop or choose images to start OCR.Space extraction automatically."
+                    ? `Drop or choose images to start ${ocrProviderLabel} OCR extraction automatically.`
                     : state === "processing"
                       ? `Extracting ${files.length} image${files.length === 1 ? "" : "s"} and preparing the workbook.`
                       : state === "complete"
                         ? "Workbook downloaded automatically."
                         : errorMessage}
                 </p>
+                <dl className="mt-3 grid gap-1 text-xs text-slate-500">
+                  <div className="flex justify-between gap-3">
+                    <dt>Provider</dt>
+                    <dd className="font-medium text-slate-700">{ocrProviderLabel}</dd>
+                  </div>
+                </dl>
                 {state === "processing" ? (
                   <div className="mt-4 h-2 overflow-hidden rounded-full bg-white">
                     <div className="h-full w-1/2 animate-pulse rounded-full bg-teal-700" />

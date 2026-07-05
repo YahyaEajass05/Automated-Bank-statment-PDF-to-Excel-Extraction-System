@@ -76,7 +76,7 @@ export default function FileUpload({ files, onFilesChange }: FileUploadProps) {
         </h2>
         <p className="mt-2 max-w-md text-sm leading-6 text-slate-600">
           Select multiple text-based, scanned, or complex estimate files. The
-          backend will choose PyMuPDF, pdfplumber, OCR.Space, or Tesseract per file.
+          backend will choose PyMuPDF, pdfplumber, Google Vision, OCR.Space, or Tesseract per file.
         </p>
         <button
           type="button"

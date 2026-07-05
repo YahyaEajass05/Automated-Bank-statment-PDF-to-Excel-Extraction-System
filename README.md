@@ -1,4 +1,4 @@
-# Automated Financial Document PDF to Excel Extraction System
+# Automated Financial Document to Excel Extraction System
 
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white">
@@ -6,17 +6,19 @@
   <img alt="Next.js" src="https://img.shields.io/badge/Next.js-16-000000?style=for-the-badge&logo=nextdotjs&logoColor=white">
   <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=111111">
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-6-3178C6?style=for-the-badge&logo=typescript&logoColor=white">
+  <img alt="Google Cloud" src="https://img.shields.io/badge/Google%20Cloud-integrated-4285F4?style=for-the-badge&logo=googlecloud&logoColor=white">
 </p>
 
 <p align="center">
-  <img alt="OCR" src="https://img.shields.io/badge/OCR-Tesseract%20%7C%20OCR.Space-7C3AED?style=for-the-badge">
+  <img alt="Cloud Vision" src="https://img.shields.io/badge/Cloud%20Vision-OCR-4285F4?style=for-the-badge&logo=googlecloud&logoColor=white">
+  <img alt="OCR" src="https://img.shields.io/badge/OCR-Google%20Vision%20%7C%20Tesseract%20%7C%20OCR.Space-7C3AED?style=for-the-badge">
   <img alt="Excel" src="https://img.shields.io/badge/Excel-XLSX-217346?style=for-the-badge&logo=microsoftexcel&logoColor=white">
   <img alt="MongoDB" src="https://img.shields.io/badge/MongoDB-optional-47A248?style=for-the-badge&logo=mongodb&logoColor=white">
   <img alt="Status" src="https://img.shields.io/badge/status-active%20development-0F766E?style=for-the-badge">
   <img alt="License" src="https://img.shields.io/badge/license-not%20specified-lightgrey?style=for-the-badge">
 </p>
 
-Full-stack extraction platform for converting bank statements, invoices, estimates, quotations, scanned PDFs, image-heavy PDFs, and raw financial images into clean Excel workbooks. The system combines PDF text extraction, table extraction, OCR fallback, source-grounded mapping, validation checks, workbook generation, and optional MongoDB/GridFS history.
+Full-stack document automation platform for converting bank statements, invoices, estimates, quotations, scanned PDFs, image-heavy PDFs, and raw financial images into clean Excel workbooks. The system combines PDF text extraction, table extraction, Google Cloud Vision OCR, OCR fallback routing, source-grounded mapping, validation checks, workbook generation, and optional MongoDB/GridFS history.
 
 ## Table of Contents
 
@@ -47,9 +49,11 @@ Full-stack extraction platform for converting bank statements, invoices, estimat
 | PDF to Excel | Single and batch extraction for estimates, invoices, quotations, finance PDFs, and bank statements. |
 | Image PDF OCR | Handles scanned PDFs, invoice screenshots placed on PDF pages, and image files embedded as PDF attachments. |
 | Raw image OCR | Dedicated image workflow for JPG, PNG, TIFF, BMP, and GIF financial documents. |
+| Google Cloud Vision OCR | Uses Cloud Vision document text detection for scanned PDFs, image PDFs, embedded PDF images, and direct financial image uploads. |
 | Bank statements | Extracts transaction rows, debit/payment, credit/receipt, running balance, opening balance, closing balance, total debits, and total credits. |
 | Estimate-style documents | Extracts line items, quantities, prices, tax, discounts, charges, subtotals, and grand totals. |
-| OCR routing | Supports OCR.Space cloud OCR and local Tesseract fallback with quality-based provider selection. |
+| OCR routing | Supports Google Cloud Vision, OCR.Space cloud OCR, and local Tesseract fallback with quality-based provider selection. |
+| Layout-aware OCR | Rebuilds Google Vision word coordinates into table-like rows before mapping image invoices to Excel. |
 | Candidate scoring | Compares selectable text, rendered-page OCR, and embedded-image OCR before keeping the strongest result. |
 | Excel output | Generates dynamic workbook sheets for successful records, review records, bank statements, and processing errors. |
 | Persistence | Stores batch metadata and workbook binaries in MongoDB/GridFS when configured. |
@@ -81,6 +85,7 @@ FastAPI routes
   |      - pdfplumber table extraction
   |
   +--> ocr_service.py
+  |      - Google Cloud Vision API
   |      - OCR.Space API
   |      - local Tesseract OCR
   |      - rendered-page OCR
@@ -185,6 +190,7 @@ http://localhost:3000
 - Uvicorn
 - PyMuPDF for PDF validation and selectable text extraction
 - pdfplumber for PDF table extraction
+- Google Cloud Vision API for image OCR
 - OCR.Space API for cloud OCR
 - Tesseract OCR for local OCR fallback
 - XlsxWriter for workbook generation
@@ -407,7 +413,7 @@ The backend performs the following pipeline:
 4. Validate page count and encryption status with PyMuPDF.
 5. Analyze selectable text quality, page image coverage, and embedded image attachments.
 6. Use PyMuPDF and pdfplumber for strong text-based PDFs.
-7. Use OCR.Space or Tesseract for scanned, low-quality, or image-heavy PDFs.
+7. Use Google Vision, OCR.Space, or Tesseract for scanned, low-quality, or image-heavy PDFs.
 8. When a selectable-text PDF still produces weak records, OCR the rendered page and OCR large embedded/page images, then keep the strongest structured result.
 9. Detect document type: bank statement, estimate, quotation, or finance estimate.
 10. Map extracted text and tables into a normalized record structure.
@@ -505,9 +511,26 @@ OCR modes:
 
 ```env
 OCR_PROVIDER=auto
+OCR_PROVIDER=google_vision
 OCR_PROVIDER=ocr_space
 OCR_PROVIDER=tesseract
 ```
+
+### Google Cloud Vision
+
+Google Cloud Vision can be used as the primary OCR provider for image uploads, scanned PDFs, and extracted PDF image content.
+
+```env
+OCR_PROVIDER=google_vision
+GOOGLE_CLOUD_VISION_CREDENTIALS_FILE=google-vision-key.json
+GOOGLE_CLOUD_VISION_TIMEOUT_SECONDS=120
+GOOGLE_CLOUD_VISION_MAX_IMAGE_MB=20
+```
+
+You can also use Google Application Default Credentials by setting `GOOGLE_APPLICATION_CREDENTIALS` outside the app environment.
+For local development, `backend/google-vision-key.json` is auto-detected when present and is ignored by git.
+
+Google Vision OCR is post-processed with word bounding boxes so invoice rows keep table spacing. The backend rebuilds table-like rows before mapping, then uses those rows to populate item descriptions, quantities, unit prices, line totals, subtotals, and grand totals more reliably. If `OCR_PROVIDER=auto`, Google Vision is attempted first for image uploads and for OCR-friendly scanned/image PDF content, with fallback providers used when configured.
 
 ### OCR.Space
 
@@ -540,6 +563,7 @@ If Tesseract is already available on `PATH`, `TESSERACT_CMD` can be left blank.
 - Node.js `>=20.9.0`
 - npm `>=10.0.0`
 - MongoDB local or Atlas connection string for history persistence
+- Google Cloud Vision service account or Application Default Credentials optional
 - Tesseract OCR optional but recommended for scanned PDFs
 - OCR.Space API key optional
 
@@ -631,7 +655,10 @@ http://localhost:3000
 | `VALIDATION_AMOUNT_ABS_TOLERANCE` | Absolute amount tolerance |
 | `VALIDATION_AMOUNT_RELATIVE_TOLERANCE` | Relative amount tolerance |
 | `VALIDATION_REQUIRE_LINE_ITEMS` | Require extracted rows |
-| `OCR_PROVIDER` | `auto`, `ocr_space`, or `tesseract` |
+| `OCR_PROVIDER` | `auto`, `google_vision`, `ocr_space`, or `tesseract` |
+| `GOOGLE_CLOUD_VISION_CREDENTIALS_FILE` | Optional service-account JSON path relative to `backend/` |
+| `GOOGLE_CLOUD_VISION_TIMEOUT_SECONDS` | Google Vision request timeout |
+| `GOOGLE_CLOUD_VISION_MAX_IMAGE_MB` | Maximum image size sent to Google Vision |
 | `OCR_SPACE_API_KEY` | OCR.Space API key |
 | `TESSERACT_CMD` | Local Tesseract executable path |
 | `TESSERACT_LANG` | Tesseract language code |
@@ -710,6 +737,7 @@ npm run start
 - PDF layouts vary widely. The mapper supports common bank statement and estimate layouts, but unusual tables may need mapper enhancements.
 - OCR quality depends on scan resolution, rotation, contrast, and language data.
 - OCR.Space accuracy and availability depend on network access, API key validity, quota, and provider limits.
+- Google Cloud Vision availability depends on Google Cloud credentials, API enablement, quota, and billing configuration.
 - Tesseract accuracy depends on the installed executable, trained language data, and local image quality.
 - Bank statement debit/credit inference depends on visible running balance movement when columns are not clearly separated.
 - Source-grounded extraction intentionally leaves fields blank when the uploaded PDF does not contain the value.

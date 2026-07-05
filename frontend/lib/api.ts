@@ -16,6 +16,20 @@ export type ServiceStatus = {
   ocr?: {
     configured?: boolean;
     preferred_provider?: string;
+    quality_thresholds?: {
+      min_text_chars?: number;
+      min_confidence?: number;
+      run_secondary_on_low_quality?: boolean;
+    };
+    auto_routing?: {
+      local_above_pages?: number;
+      local_above_mb?: number;
+    };
+    providers?: {
+      google_vision?: OcrProviderStatus;
+      ocr_space?: OcrProviderStatus;
+      tesseract?: OcrProviderStatus;
+    };
     issues?: string[];
   };
   mongodb?: {
@@ -24,6 +38,23 @@ export type ServiceStatus = {
     database?: string;
     issues?: string[];
   };
+};
+
+export type OcrProviderStatus = {
+  configured?: boolean;
+  package_available?: boolean;
+  credentials_configured?: boolean;
+  credentials_file_exists?: boolean | null;
+  credentials_filename?: string | null;
+  credentials_mode?: string;
+  api_key_configured?: boolean;
+  tesseract_available?: boolean;
+  tesseract_version?: string | null;
+  language?: string;
+  timeout_seconds?: number;
+  max_image_mb?: number;
+  max_file_mb?: number;
+  issues?: string[];
 };
 
 export type DbStatus = {

@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, List
@@ -54,7 +55,7 @@ class Settings(BaseSettings):
     validation_require_estimate_metadata: bool = Field(
         default=False, alias="VALIDATION_REQUIRE_ESTIMATE_METADATA"
     )
-    ocr_provider: str = Field(default="ocr_space", alias="OCR_PROVIDER")
+    ocr_provider: str = Field(default="auto", alias="OCR_PROVIDER")
     tesseract_cmd: str | None = Field(default=None, alias="TESSERACT_CMD")
     tesseract_lang: str = Field(default="eng", alias="TESSERACT_LANG")
     ocr_dpi: int = Field(default=300, alias="OCR_DPI")
@@ -83,6 +84,15 @@ class Settings(BaseSettings):
     ocr_space_timeout_seconds: int = Field(default=120, alias="OCR_SPACE_TIMEOUT_SECONDS")
     ocr_space_max_file_mb: float = Field(default=5.0, alias="OCR_SPACE_MAX_FILE_MB")
     ocr_space_retry_count: int = Field(default=2, alias="OCR_SPACE_RETRY_COUNT")
+    google_cloud_vision_credentials_file: str | None = Field(
+        default=None, alias="GOOGLE_CLOUD_VISION_CREDENTIALS_FILE"
+    )
+    google_cloud_vision_timeout_seconds: int = Field(
+        default=120, alias="GOOGLE_CLOUD_VISION_TIMEOUT_SECONDS"
+    )
+    google_cloud_vision_max_image_mb: float = Field(
+        default=20.0, alias="GOOGLE_CLOUD_VISION_MAX_IMAGE_MB"
+    )
     mongodb_uri: str | None = Field(default=None, alias="MONGODB_URI")
     mongodb_database: str = Field(
         default="estimates_automation", alias="MONGODB_DATABASE"
@@ -117,6 +127,21 @@ class Settings(BaseSettings):
             if unix_executable.exists():
                 return unix_executable
         return resolved_path
+
+    @property
+    def resolved_google_vision_credentials_file(self) -> Path | None:
+        configured_path = (
+            self.google_cloud_vision_credentials_file
+            or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+        )
+        if not configured_path:
+            local_credentials_file = BASE_DIR / "google-vision-key.json"
+            return local_credentials_file if local_credentials_file.exists() else None
+
+        credentials_path = Path(configured_path)
+        if credentials_path.is_absolute():
+            return credentials_path
+        return BASE_DIR / credentials_path
 
     def tesseract_status(self) -> dict[str, Any]:
         issues: list[str] = []
@@ -176,23 +201,57 @@ class Settings(BaseSettings):
             "issues": issues,
         }
 
+    def google_vision_status(self) -> dict[str, Any]:
+        issues: list[str] = []
+        try:
+            from google.cloud import vision  # noqa: F401
+
+            package_available = True
+        except Exception as exc:
+            package_available = False
+            issues.append(f"google-cloud-vision package is not available: {exc}")
+
+        credentials_file = self.resolved_google_vision_credentials_file
+        credentials_configured = bool(credentials_file)
+        credentials_file_exists = credentials_file.exists() if credentials_file else None
+        if credentials_file and not credentials_file_exists:
+            issues.append(f"Google Vision credentials file was not found: {credentials_file}")
+        if not credentials_file:
+            issues.append(
+                "No explicit Google Vision credentials file configured; "
+                "Application Default Credentials will be used if available."
+            )
+
+        return {
+            "configured": package_available and (credentials_file_exists is not False),
+            "package_available": package_available,
+            "credentials_configured": credentials_configured,
+            "credentials_file_exists": credentials_file_exists,
+            "credentials_filename": credentials_file.name if credentials_file else None,
+            "credentials_mode": "service_account_file" if credentials_file else "application_default_credentials",
+            "timeout_seconds": self.google_cloud_vision_timeout_seconds,
+            "max_image_mb": self.google_cloud_vision_max_image_mb,
+            "issues": issues,
+        }
+
     def ocr_status(self) -> dict[str, Any]:
         ocr_space = self.ocr_space_status()
         tesseract = self.tesseract_status()
+        google_vision = self.google_vision_status()
         provider = self.ocr_provider.lower().strip()
-        supported_provider = provider in {"auto", "ocr_space", "tesseract"}
+        supported_provider = provider in {"auto", "ocr_space", "tesseract", "google_vision"}
 
         issues = []
         if not supported_provider:
             issues.append(
-                "Unsupported OCR_PROVIDER. Use auto, ocr_space, or tesseract."
+                "Unsupported OCR_PROVIDER. Use auto, google_vision, ocr_space, or tesseract."
             )
-        if not ocr_space["configured"] and not tesseract["configured"]:
+        if not ocr_space["configured"] and not tesseract["configured"] and not google_vision["configured"]:
             issues.append("No OCR provider is currently configured.")
 
         return {
             "configured": supported_provider
-            and (ocr_space["configured"] or tesseract["configured"]),
+            and (ocr_space["configured"] or tesseract["configured"] or google_vision["configured"]),
             "preferred_provider": provider,
             "quality_thresholds": {
                 "min_text_chars": self.ocr_min_text_chars,
@@ -204,6 +263,7 @@ class Settings(BaseSettings):
                 "local_above_mb": self.ocr_auto_local_above_mb,
             },
             "providers": {
+                "google_vision": google_vision,
                 "ocr_space": ocr_space,
                 "tesseract": tesseract,
             },
@@ -249,6 +309,7 @@ class Settings(BaseSettings):
             "validation_require_line_items": self.validation_require_line_items,
             "validation_allow_negative_discount": self.validation_allow_negative_discount,
             "validation_require_estimate_metadata": self.validation_require_estimate_metadata,
+            "google_cloud_vision_max_image_mb": self.google_cloud_vision_max_image_mb,
             "mongodb_configured": bool(self.mongodb_uri and self.mongodb_uri.strip()),
         }
 

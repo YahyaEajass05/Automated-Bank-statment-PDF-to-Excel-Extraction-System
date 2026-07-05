@@ -42,6 +42,34 @@ ESTIMATE_COLUMNS = [
     ("issues", "Issues", "long_text", 70),
 ]
 
+ESTIMATE_ALWAYS_COLUMNS = {
+    "record_id",
+    "estimate_no",
+    "estimate_date",
+    "supplier_name",
+    "customer_name",
+    "currency",
+    "item_no",
+    "description",
+    "quantity",
+    "unit_price",
+    "line_total",
+    "calculated_line_total",
+    "line_total_difference",
+    "subtotal",
+    "tax",
+    "discount",
+    "additional_charges",
+    "grand_total",
+    "calculated_grand_total",
+    "grand_total_difference",
+    "source_file",
+    "extraction_method",
+    "status",
+    "issue_count",
+    "issues",
+}
+
 STATEMENT_COLUMNS = [
     ("record_id", "Record ID", "text", 18),
     ("source_file", "Source Filename", "text", 30),
@@ -323,6 +351,13 @@ def _column_index(key: str, columns: list[tuple]) -> int:
     raise ValueError(f"Unknown column key: {key}")
 
 
+def _column_index_or_none(key: str, columns: list[tuple]) -> int | None:
+    for index, (column_key, *_rest) in enumerate(columns):
+        if column_key == key:
+            return index
+    return None
+
+
 def _is_blank(value: Any) -> bool:
     return value is None or value == ""
 
@@ -343,15 +378,17 @@ def _columns_with_data(
 
 
 def _apply_estimate_conditional_formats(
-    worksheet, row_count: int, formats: dict[str, Any]
+    worksheet, row_count: int, formats: dict[str, Any], columns: list[tuple]
 ) -> None:
     first_row = 1
     last_row = row_count
-    line_diff_col = _column_index("line_total_difference", ESTIMATE_COLUMNS)
-    grand_diff_col = _column_index("grand_total_difference", ESTIMATE_COLUMNS)
-    issue_count_col = _column_index("issue_count", ESTIMATE_COLUMNS)
+    line_diff_col = _column_index_or_none("line_total_difference", columns)
+    grand_diff_col = _column_index_or_none("grand_total_difference", columns)
+    issue_count_col = _column_index_or_none("issue_count", columns)
 
     for column in [line_diff_col, grand_diff_col]:
+        if column is None:
+            continue
         worksheet.conditional_format(
             first_row,
             column,
@@ -366,13 +403,14 @@ def _apply_estimate_conditional_formats(
             },
         )
 
-    worksheet.conditional_format(
-        first_row,
-        issue_count_col,
-        last_row,
-        issue_count_col,
-        {"type": "cell", "criteria": ">", "value": 0, "format": formats["warning"]},
-    )
+    if issue_count_col is not None:
+        worksheet.conditional_format(
+            first_row,
+            issue_count_col,
+            last_row,
+            issue_count_col,
+            {"type": "cell", "criteria": ">", "value": 0, "format": formats["warning"]},
+        )
 
 
 def _apply_issue_conditional_format(
@@ -398,13 +436,18 @@ def _write_estimate_sheet(
     empty_message: str,
     formats: dict[str, Any],
 ) -> None:
-    _setup_data_sheet(worksheet, ESTIMATE_COLUMNS, formats)
+    columns = _columns_with_data(
+        ESTIMATE_COLUMNS,
+        rows,
+        ESTIMATE_ALWAYS_COLUMNS,
+    )
+    _setup_data_sheet(worksheet, columns, formats)
     worksheet.set_landscape()
     worksheet.set_paper(9)
     worksheet.fit_to_pages(1, 0)
 
     for row_index, row_data in enumerate(rows, start=1):
-        for column_index, (key, _, column_type, _) in enumerate(ESTIMATE_COLUMNS):
+        for column_index, (key, _, column_type, _) in enumerate(columns):
             _write_cell(
                 worksheet,
                 row_index,
@@ -415,10 +458,10 @@ def _write_estimate_sheet(
             )
 
     if rows:
-        _add_table_if_rows(worksheet, len(rows), ESTIMATE_COLUMNS, table_name)
-        _apply_estimate_conditional_formats(worksheet, len(rows), formats)
+        _add_table_if_rows(worksheet, len(rows), columns, table_name)
+        _apply_estimate_conditional_formats(worksheet, len(rows), formats, columns)
     else:
-        worksheet.autofilter(0, 0, 0, len(ESTIMATE_COLUMNS) - 1)
+        worksheet.autofilter(0, 0, 0, len(columns) - 1)
         worksheet.write(1, 0, empty_message, formats["empty"])
 
 
