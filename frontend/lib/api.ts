@@ -16,6 +16,8 @@ export type ServiceStatus = {
   ocr?: {
     configured?: boolean;
     preferred_provider?: string;
+    supported_upload_providers?: OcrUploadProvider[];
+    provider_aliases?: Record<string, OcrUploadProvider>;
     quality_thresholds?: {
       min_text_chars?: number;
       min_confidence?: number;
@@ -74,9 +76,18 @@ export type UploadResult = {
   mongoId: string;
   durationMs: number | null;
   storageIssues: string;
+  ocrProvider: string;
+  forceOcr: boolean | null;
   successRecords: number;
   needsReviewRecords: number;
   processingErrors: number;
+};
+
+export type OcrUploadProvider = "auto" | "google_vision" | "ocr_space" | "tesseract";
+
+export type UploadOcrOptions = {
+  ocrProvider?: OcrUploadProvider;
+  forceOcr?: boolean;
 };
 
 export type ExtractedItem = {
@@ -177,6 +188,7 @@ function numberHeader(response: Response, name: string) {
 function uploadResultFromResponse(response: Response, blob: Blob): UploadResult {
   const duration = response.headers.get("X-Estimate-Batch-Duration-Ms");
   const parsedDuration = duration ? Number(duration) : Number.NaN;
+  const forceOcr = response.headers.get("X-Estimate-Force-OCR");
 
   return {
     blob,
@@ -187,10 +199,21 @@ function uploadResultFromResponse(response: Response, blob: Blob): UploadResult 
     mongoId: response.headers.get("X-Estimate-Mongo-Id") || "",
     durationMs: Number.isFinite(parsedDuration) ? parsedDuration : null,
     storageIssues: response.headers.get("X-Estimate-Storage-Issues") || "",
+    ocrProvider: response.headers.get("X-Estimate-OCR-Provider") || "",
+    forceOcr: forceOcr ? forceOcr === "true" : null,
     successRecords: numberHeader(response, "X-Estimate-Success-Records"),
     needsReviewRecords: numberHeader(response, "X-Estimate-Needs-Review-Records"),
     processingErrors: numberHeader(response, "X-Estimate-Processing-Errors"),
   };
+}
+
+function appendOcrOptions(formData: FormData, options?: UploadOcrOptions) {
+  if (options?.ocrProvider) {
+    formData.append("ocr_provider", options.ocrProvider);
+  }
+  if (typeof options?.forceOcr === "boolean") {
+    formData.append("force_ocr", String(options.forceOcr));
+  }
 }
 
 export async function getServiceStatus(): Promise<ServiceStatus> {
@@ -259,9 +282,10 @@ export async function downloadSavedWorkbook(batchId: string): Promise<UploadResu
   return uploadResultFromResponse(response, await response.blob());
 }
 
-export async function uploadSingleEstimatePdf(file: File) {
+export async function uploadSingleEstimatePdf(file: File, options?: UploadOcrOptions) {
   const formData = new FormData();
   formData.append("file", file);
+  appendOcrOptions(formData, options);
 
   const response = await fetch(`${API_BASE_URL}/api/estimates/single`, {
     method: "POST",
@@ -275,9 +299,10 @@ export async function uploadSingleEstimatePdf(file: File) {
   return uploadResultFromResponse(response, await response.blob());
 }
 
-export async function uploadEstimatePdfs(files: File[]) {
+export async function uploadEstimatePdfs(files: File[], options?: UploadOcrOptions) {
   const formData = new FormData();
   files.forEach((file) => formData.append("files", file));
+  appendOcrOptions(formData, options);
 
   const response = await fetch(`${API_BASE_URL}/api/estimates/upload`, {
     method: "POST",
@@ -291,9 +316,10 @@ export async function uploadEstimatePdfs(files: File[]) {
   return uploadResultFromResponse(response, await response.blob());
 }
 
-export async function uploadSingleFinancialImage(file: File) {
+export async function uploadSingleFinancialImage(file: File, options?: UploadOcrOptions) {
   const formData = new FormData();
   formData.append("file", file);
+  appendOcrOptions(formData, options);
 
   const response = await fetch(`${API_BASE_URL}/api/estimates/images/single`, {
     method: "POST",
@@ -307,9 +333,10 @@ export async function uploadSingleFinancialImage(file: File) {
   return uploadResultFromResponse(response, await response.blob());
 }
 
-export async function uploadFinancialImages(files: File[]) {
+export async function uploadFinancialImages(files: File[], options?: UploadOcrOptions) {
   const formData = new FormData();
   files.forEach((file) => formData.append("files", file));
+  appendOcrOptions(formData, options);
 
   const response = await fetch(`${API_BASE_URL}/api/estimates/images/upload`, {
     method: "POST",

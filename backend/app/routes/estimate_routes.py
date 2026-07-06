@@ -4,7 +4,7 @@ from io import BytesIO
 from typing import List
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.responses import StreamingResponse
@@ -16,6 +16,7 @@ from app.services.extraction_mapper import (
     map_text_and_tables_to_estimate,
 )
 from app.services.ocr_service import (
+    SUPPORTED_OCR_PROVIDERS,
     get_ocr_status,
     process_pdf_embedded_images_with_best_ocr,
     process_image_with_best_ocr,
@@ -66,6 +67,16 @@ ALLOWED_IMAGE_CONTENT_TYPES = {
     "",
     None,
 }
+OCR_PROVIDER_ALIASES = {
+    "google": "google_vision",
+    "google_cloud": "google_vision",
+    "google_cloud_vision": "google_vision",
+    "cloud_vision": "google_vision",
+    "vision": "google_vision",
+    "ocr.space": "ocr_space",
+    "ocrspace": "ocr_space",
+    "ocr-space": "ocr_space",
+}
 
 
 def _has_pdf_upload_metadata(upload: UploadFile) -> bool:
@@ -96,6 +107,29 @@ def _format_utc(value: datetime) -> str:
 
 def _duration_ms(started_at: datetime, completed_at: datetime) -> int:
     return round((completed_at - started_at).total_seconds() * 1000)
+
+
+def _normalize_requested_ocr_provider(ocr_provider: str | None) -> str | None:
+    if ocr_provider is None or not str(ocr_provider).strip():
+        return None
+
+    normalized = str(ocr_provider).lower().strip()
+    normalized = OCR_PROVIDER_ALIASES.get(normalized, normalized)
+    if normalized not in SUPPORTED_OCR_PROVIDERS:
+        allowed = ", ".join(sorted(SUPPORTED_OCR_PROVIDERS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported OCR provider '{ocr_provider}'. Use one of: {allowed}.",
+        )
+    return normalized
+
+
+def _effective_pdf_force_ocr(ocr_provider: str | None, force_ocr: bool) -> bool:
+    return force_ocr or bool(ocr_provider and ocr_provider != "auto")
+
+
+def _is_explicit_pdf_ocr_provider(ocr_provider: str | None) -> bool:
+    return bool(ocr_provider and ocr_provider != "auto")
 
 
 def _validate_upload_batch(files: list[UploadFile]) -> None:
@@ -210,15 +244,29 @@ def _process_text_pdf(file_path: Path, original_filename: str) -> dict:
     return map_text_and_tables_to_estimate(text, tables, original_filename)
 
 
-def _process_ocr_pdf(file_path: Path, original_filename: str) -> dict:
-    ocr_result = process_with_best_ocr(str(file_path))
+def _process_ocr_pdf(
+    file_path: Path,
+    original_filename: str,
+    ocr_provider: str | None = None,
+) -> dict:
+    ocr_result = process_with_best_ocr(
+        str(file_path),
+        provider_override=ocr_provider,
+    )
     if ocr_result.get("error"):
         raise RuntimeError(ocr_result["error"])
     return map_ocr_to_estimate(ocr_result, original_filename)
 
 
-def _process_pdf_images_ocr(file_path: Path, original_filename: str) -> dict:
-    ocr_result = process_pdf_embedded_images_with_best_ocr(str(file_path))
+def _process_pdf_images_ocr(
+    file_path: Path,
+    original_filename: str,
+    ocr_provider: str | None = None,
+) -> dict:
+    ocr_result = process_pdf_embedded_images_with_best_ocr(
+        str(file_path),
+        provider_override=ocr_provider,
+    )
     if ocr_result.get("error"):
         raise RuntimeError(ocr_result["error"])
     return map_ocr_to_estimate(ocr_result, original_filename)
@@ -318,6 +366,37 @@ def _should_try_pdf_image_ocr(pdf_analysis: dict, estimate: dict | None) -> bool
     return estimate.get("status") != "success"
 
 
+def _should_run_rendered_pdf_ocr(
+    pdf_analysis: dict,
+    text_candidate: dict | None,
+    force_ocr: bool,
+) -> bool:
+    return force_ocr or not pdf_analysis["has_selectable_text"] or _should_try_pdf_ocr_fallback(
+        pdf_analysis,
+        text_candidate,
+    )
+
+
+def _should_run_direct_pdf_image_ocr(
+    pdf_analysis: dict,
+    best_candidate: dict | None,
+    force_ocr: bool,
+) -> bool:
+    if not settings.pdf_enable_image_ocr_fallback:
+        return False
+    if int(pdf_analysis.get("ocr_candidate_image_count") or 0) <= 0:
+        return False
+    return force_ocr or _should_try_pdf_image_ocr(pdf_analysis, best_candidate)
+
+
+def _pdf_candidate_is_fast_path_complete(estimate: dict | None) -> bool:
+    if not estimate or not _estimate_has_useful_data(estimate):
+        return False
+    if estimate.get("status") == "success":
+        return True
+    return not _critical_pdf_review_issue(estimate)
+
+
 def _validated_pdf_candidate(
     raw_estimate: dict,
     pdf_analysis: dict,
@@ -333,13 +412,24 @@ def _select_best_pdf_candidate(candidates: list[dict]) -> dict:
     return max(candidates, key=_pdf_candidate_score)
 
 
-def _process_saved_pdf(file_path: Path, original_filename: str) -> dict:
+def _process_saved_pdf(
+    file_path: Path,
+    original_filename: str,
+    ocr_provider: str | None = None,
+    force_ocr: bool = False,
+) -> dict:
     pdf_analysis = analyze_pdf(str(file_path))
 
     candidates: list[dict] = []
     extraction_errors: list[str] = []
     text_candidate: dict | None = None
     ocr_candidate: dict | None = None
+    image_ocr_candidate: dict | None = None
+    direct_image_ocr_first = (
+        _is_explicit_pdf_ocr_provider(ocr_provider)
+        and _should_run_direct_pdf_image_ocr(pdf_analysis, text_candidate, force_ocr)
+    )
+    rendered_ocr_skipped = False
 
     if pdf_analysis["has_selectable_text"]:
         try:
@@ -352,29 +442,47 @@ def _process_saved_pdf(file_path: Path, original_filename: str) -> dict:
         except Exception as exc:
             extraction_errors.append(f"Selectable text extraction failed: {exc}")
 
-    if not pdf_analysis["has_selectable_text"] or _should_try_pdf_ocr_fallback(
+    if direct_image_ocr_first:
+        try:
+            image_ocr_candidate = _validated_pdf_candidate(
+                _process_pdf_images_ocr(file_path, original_filename, ocr_provider),
+                pdf_analysis,
+                "embedded_image_ocr",
+            )
+            candidates.append(image_ocr_candidate)
+        except Exception as exc:
+            extraction_errors.append(f"Embedded image OCR failed: {exc}")
+
+    if _should_run_rendered_pdf_ocr(
         pdf_analysis,
         text_candidate,
+        force_ocr,
+    ):
+        if _pdf_candidate_is_fast_path_complete(image_ocr_candidate):
+            rendered_ocr_skipped = True
+        else:
+            try:
+                ocr_candidate = _validated_pdf_candidate(
+                    _process_ocr_pdf(file_path, original_filename, ocr_provider),
+                    pdf_analysis,
+                    "rendered_page_ocr",
+                )
+                candidates.append(ocr_candidate)
+            except Exception as exc:
+                extraction_errors.append(f"Rendered page OCR failed: {exc}")
+
+    if not direct_image_ocr_first and _should_run_direct_pdf_image_ocr(
+        pdf_analysis,
+        ocr_candidate or text_candidate,
+        force_ocr,
     ):
         try:
-            ocr_candidate = _validated_pdf_candidate(
-                _process_ocr_pdf(file_path, original_filename),
+            image_ocr_candidate = _validated_pdf_candidate(
+                _process_pdf_images_ocr(file_path, original_filename, ocr_provider),
                 pdf_analysis,
-                "rendered_page_ocr",
+                "embedded_image_ocr",
             )
-            candidates.append(ocr_candidate)
-        except Exception as exc:
-            extraction_errors.append(f"Rendered page OCR failed: {exc}")
-
-    if _should_try_pdf_image_ocr(pdf_analysis, ocr_candidate or text_candidate):
-        try:
-            candidates.append(
-                _validated_pdf_candidate(
-                    _process_pdf_images_ocr(file_path, original_filename),
-                    pdf_analysis,
-                    "embedded_image_ocr",
-                )
-            )
+            candidates.append(image_ocr_candidate)
         except Exception as exc:
             extraction_errors.append(f"Embedded image OCR failed: {exc}")
 
@@ -398,6 +506,10 @@ def _process_saved_pdf(file_path: Path, original_filename: str) -> dict:
         "max_page_image_coverage": pdf_analysis.get("max_page_image_coverage"),
         "looks_scanned": pdf_analysis["looks_scanned"],
         "selected_extraction_path": validated.get("pdf_extraction_path"),
+        "requested_ocr_provider": ocr_provider or settings.ocr_provider,
+        "force_ocr": force_ocr,
+        "ocr_speed_strategy": "direct_image_first" if direct_image_ocr_first else "standard",
+        "rendered_ocr_skipped": rendered_ocr_skipped,
         "candidate_scores": [
             {
                 "path": candidate.get("pdf_extraction_path"),
@@ -413,9 +525,16 @@ def _process_saved_pdf(file_path: Path, original_filename: str) -> dict:
     return validated
 
 
-def _process_saved_image(file_path: Path, original_filename: str) -> dict:
+def _process_saved_image(
+    file_path: Path,
+    original_filename: str,
+    ocr_provider: str | None = None,
+) -> dict:
     metadata = image_metadata(file_path)
-    ocr_result = process_image_with_best_ocr(str(file_path))
+    ocr_result = process_image_with_best_ocr(
+        str(file_path),
+        provider_override=ocr_provider,
+    )
     if ocr_result.get("error"):
         raise RuntimeError(ocr_result["error"])
 
@@ -606,8 +725,12 @@ def download_saved_workbook(batch_id: str) -> StreamingResponse:
 async def _process_uploads_to_workbook(
     background_tasks: BackgroundTasks,
     files: List[UploadFile],
+    ocr_provider: str | None = None,
+    force_ocr: bool = False,
 ) -> FileResponse:
     _validate_upload_batch(files)
+    normalized_ocr_provider = _normalize_requested_ocr_provider(ocr_provider)
+    force_ocr = _effective_pdf_force_ocr(normalized_ocr_provider, force_ocr)
 
     batch_id = uuid4().hex
     started_at = datetime.now(timezone.utc)
@@ -645,6 +768,8 @@ async def _process_uploads_to_workbook(
                 _process_saved_pdf,
                 saved_path,
                 original_filename,
+                normalized_ocr_provider,
+                force_ocr,
             )
             estimates.append(estimate)
         except Exception as exc:
@@ -663,6 +788,8 @@ async def _process_uploads_to_workbook(
         "generated_at": _format_utc(completed_at),
         "duration_ms": _duration_ms(started_at, completed_at),
         "uploaded_files": uploaded_filenames,
+        "requested_ocr_provider": normalized_ocr_provider or settings.ocr_provider,
+        "force_ocr": force_ocr,
     }
 
     output_name = f"estimate_extraction_{batch_id}.xlsx"
@@ -699,6 +826,8 @@ async def _process_uploads_to_workbook(
         "X-Estimate-Mongo-Id": storage_result.get("mongo_id") or "",
         "X-Estimate-Batch-Duration-Ms": str(batch_metadata["duration_ms"]),
         "X-Estimate-Storage-Issues": "; ".join(storage_result.get("issues") or []),
+        "X-Estimate-OCR-Provider": normalized_ocr_provider or settings.ocr_provider,
+        "X-Estimate-Force-OCR": str(force_ocr).lower(),
         "Cache-Control": "no-store",
     }
 
@@ -714,8 +843,10 @@ async def _process_uploads_to_workbook(
 async def _process_image_uploads_to_workbook(
     background_tasks: BackgroundTasks,
     files: List[UploadFile],
+    ocr_provider: str | None = None,
 ) -> FileResponse:
     _validate_image_upload_batch(files)
+    normalized_ocr_provider = _normalize_requested_ocr_provider(ocr_provider)
 
     batch_id = uuid4().hex
     started_at = datetime.now(timezone.utc)
@@ -751,6 +882,7 @@ async def _process_image_uploads_to_workbook(
                 _process_saved_image,
                 saved_path,
                 original_filename,
+                normalized_ocr_provider,
             )
             estimates.append(estimate)
         except Exception as exc:
@@ -771,6 +903,7 @@ async def _process_image_uploads_to_workbook(
         "generated_at": _format_utc(completed_at),
         "duration_ms": _duration_ms(started_at, completed_at),
         "uploaded_files": uploaded_filenames,
+        "requested_ocr_provider": normalized_ocr_provider or settings.ocr_provider,
     }
 
     output_name = f"image_extraction_{batch_id}.xlsx"
@@ -807,6 +940,7 @@ async def _process_image_uploads_to_workbook(
         "X-Estimate-Mongo-Id": storage_result.get("mongo_id") or "",
         "X-Estimate-Batch-Duration-Ms": str(batch_metadata["duration_ms"]),
         "X-Estimate-Storage-Issues": "; ".join(storage_result.get("issues") or []),
+        "X-Estimate-OCR-Provider": normalized_ocr_provider or settings.ocr_provider,
         "Cache-Control": "no-store",
     }
 
@@ -842,6 +976,8 @@ def api_status() -> dict:
         "ocr": {
             "configured": ocr.get("configured"),
             "preferred_provider": ocr.get("preferred_provider"),
+            "supported_upload_providers": sorted(SUPPORTED_OCR_PROVIDERS),
+            "provider_aliases": OCR_PROVIDER_ALIASES,
             "providers": ocr.get("providers", {}),
             "quality_thresholds": ocr.get("quality_thresholds", {}),
             "auto_routing": ocr.get("auto_routing", {}),
@@ -860,29 +996,53 @@ def api_status() -> dict:
 async def upload_estimates(
     background_tasks: BackgroundTasks,
     files: List[UploadFile] = File(...),
+    ocr_provider: str | None = Form(default=None),
+    force_ocr: bool = Form(default=False),
 ) -> FileResponse:
-    return await _process_uploads_to_workbook(background_tasks, files)
+    return await _process_uploads_to_workbook(
+        background_tasks,
+        files,
+        ocr_provider=ocr_provider,
+        force_ocr=force_ocr,
+    )
 
 
 @router.post("/single")
 async def upload_single_estimate(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    ocr_provider: str | None = Form(default=None),
+    force_ocr: bool = Form(default=False),
 ) -> FileResponse:
-    return await _process_uploads_to_workbook(background_tasks, [file])
+    return await _process_uploads_to_workbook(
+        background_tasks,
+        [file],
+        ocr_provider=ocr_provider,
+        force_ocr=force_ocr,
+    )
 
 
 @router.post("/images/upload")
 async def upload_financial_images(
     background_tasks: BackgroundTasks,
     files: List[UploadFile] = File(...),
+    ocr_provider: str | None = Form(default=None),
 ) -> FileResponse:
-    return await _process_image_uploads_to_workbook(background_tasks, files)
+    return await _process_image_uploads_to_workbook(
+        background_tasks,
+        files,
+        ocr_provider=ocr_provider,
+    )
 
 
 @router.post("/images/single")
 async def upload_single_financial_image(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    ocr_provider: str | None = Form(default=None),
 ) -> FileResponse:
-    return await _process_image_uploads_to_workbook(background_tasks, [file])
+    return await _process_image_uploads_to_workbook(
+        background_tasks,
+        [file],
+        ocr_provider=ocr_provider,
+    )

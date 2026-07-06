@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from io import BytesIO
 import mimetypes
 import os
@@ -24,6 +26,22 @@ PDF_IMAGE_CONTENT_TYPE_SUFFIXES = {
     "image/bmp": ".bmp",
     "image/gif": ".gif",
 }
+SUPPORTED_OCR_PROVIDERS = {"auto", "google_vision", "ocr_space", "tesseract"}
+
+
+def _normalize_ocr_provider(provider: str | None = None) -> str:
+    normalized = (provider or get_settings().ocr_provider).lower().strip()
+    aliases = {
+        "google": "google_vision",
+        "google_cloud": "google_vision",
+        "google_cloud_vision": "google_vision",
+        "cloud_vision": "google_vision",
+        "vision": "google_vision",
+        "ocr.space": "ocr_space",
+        "ocrspace": "ocr_space",
+        "ocr-space": "ocr_space",
+    }
+    return aliases.get(normalized, normalized)
 
 
 def _configure_tesseract() -> None:
@@ -181,9 +199,9 @@ def _annotate_success(result: dict, provider_name: str, attempts: list[dict]) ->
     return result
 
 
-def _provider_plan(file_path: str) -> list[str]:
+def _provider_plan(file_path: str, provider_override: str | None = None) -> list[str]:
     settings = get_settings()
-    provider = settings.ocr_provider.lower().strip()
+    provider = _normalize_ocr_provider(provider_override)
     file_size_mb = _file_size_mb(file_path)
     page_count = _pdf_page_count(file_path)
 
@@ -503,6 +521,7 @@ def re_split_columns(line: str) -> list[str]:
     return re.split(r"\s{2,}|\t+", line.strip())
 
 
+@lru_cache(maxsize=1)
 def _google_vision_client():
     _configure_google_vision_credentials()
     from google.cloud import vision
@@ -697,16 +716,7 @@ def _merge_ocr_tables(*table_groups: list[list[list[str]]]) -> list[list[list[st
     return merged
 
 
-def _run_google_vision_document_text(client: Any, image_content: bytes) -> dict:
-    from google.cloud import vision
-
-    settings = get_settings()
-    image = vision.Image(content=image_content)
-    response = client.document_text_detection(
-        image=image,
-        timeout=settings.google_cloud_vision_timeout_seconds,
-    )
-
+def _google_vision_response_result(response: Any) -> dict:
     if response.error.message:
         return {"error": response.error.message}
 
@@ -729,6 +739,139 @@ def _run_google_vision_document_text(client: Any, image_content: bytes) -> dict:
         "confidence": _google_vision_average_confidence(annotation),
         "layout_line_count": len([line for line in layout_text.splitlines() if line.strip()]),
     }
+
+
+def _run_google_vision_document_text(client: Any, image_content: bytes) -> dict:
+    from google.cloud import vision
+
+    settings = get_settings()
+    image = vision.Image(content=image_content)
+    response = client.document_text_detection(
+        image=image,
+        timeout=settings.google_cloud_vision_timeout_seconds,
+    )
+    return _google_vision_response_result(response)
+
+
+def _google_vision_candidate_batches(
+    candidates: list[tuple[str, Path]],
+) -> list[list[tuple[int, str, Path]]]:
+    settings = get_settings()
+    batch_size = max(int(settings.google_cloud_vision_batch_size or 1), 1)
+    indexed_candidates = [
+        (index, label, image_path)
+        for index, (label, image_path) in enumerate(candidates)
+    ]
+    return [
+        indexed_candidates[index : index + batch_size]
+        for index in range(0, len(indexed_candidates), batch_size)
+    ]
+
+
+def _run_google_vision_candidate_batch(
+    client: Any,
+    batch: list[tuple[int, str, Path]],
+) -> list[tuple[int, str, dict]]:
+    from google.cloud import vision
+
+    settings = get_settings()
+    requests = []
+    request_meta: list[tuple[int, str, Path, float]] = []
+    results: list[tuple[int, str, dict]] = []
+
+    for index, label, image_path in batch:
+        file_size_mb = _file_size_mb(str(image_path))
+        if file_size_mb > settings.google_cloud_vision_max_image_mb:
+            results.append(
+                (
+                    index,
+                    label,
+                    {
+                        "error": (
+                            f"Google Vision skipped because image size is {file_size_mb:.2f} MB, "
+                            f"above configured limit {settings.google_cloud_vision_max_image_mb:.2f} MB."
+                        )
+                    },
+                )
+            )
+            continue
+
+        image = vision.Image(content=image_path.read_bytes())
+        feature = vision.Feature(type_=vision.Feature.Type.DOCUMENT_TEXT_DETECTION)
+        requests.append(vision.AnnotateImageRequest(image=image, features=[feature]))
+        request_meta.append((index, label, image_path, file_size_mb))
+
+    if not requests:
+        return results
+
+    started_at = perf_counter()
+    response = client.batch_annotate_images(
+        requests=requests,
+        timeout=settings.google_cloud_vision_timeout_seconds,
+    )
+    processing_time_ms = round((perf_counter() - started_at) * 1000)
+
+    for (index, label, image_path, file_size_mb), page_response in zip(
+        request_meta,
+        response.responses,
+    ):
+        result = _google_vision_response_result(page_response)
+        if result.get("error"):
+            results.append((index, label, result))
+            continue
+
+        result.update(
+            {
+                "page_count": 1,
+                "extraction_method": "google_vision_document_text_batch",
+                "processing_time_ms": processing_time_ms,
+                "file_size_mb": round(file_size_mb, 3),
+            }
+        )
+        results.append(
+            (
+                index,
+                label,
+                _annotate_success(
+                    result,
+                    "Google Vision",
+                    [
+                        {
+                            "provider": "Google Vision",
+                            "success": True,
+                            "error": None,
+                            "quality_score": None,
+                            "quality_issue": None,
+                            "processing_time_ms": processing_time_ms,
+                        }
+                    ],
+                ),
+            )
+        )
+
+    return results
+
+
+def _run_google_vision_image_candidates(
+    candidates: list[tuple[str, Path]],
+) -> list[tuple[int, str, dict]]:
+    if error := _google_vision_status_error():
+        return [
+            (index, label, {"error": error})
+            for index, (label, _) in enumerate(candidates)
+        ]
+
+    client = _google_vision_client()
+    results: list[tuple[int, str, dict]] = []
+    for batch in _google_vision_candidate_batches(candidates):
+        try:
+            results.extend(_run_google_vision_candidate_batch(client, batch))
+        except Exception as exc:
+            results.extend(
+                (index, label, {"error": f"Google Vision batch OCR failed: {exc}"})
+                for index, label, _ in batch
+            )
+    return results
 
 
 def _google_vision_status_error(source_label: str = "Google Vision") -> str | None:
@@ -996,9 +1139,9 @@ def process_image_with_ocr_space_api(file_path: str) -> dict:
     )
 
 
-def _image_provider_plan(file_path: str) -> list[str]:
+def _image_provider_plan(file_path: str, provider_override: str | None = None) -> list[str]:
     settings = get_settings()
-    provider = settings.ocr_provider.lower().strip()
+    provider = _normalize_ocr_provider(provider_override)
     if provider == "tesseract":
         if settings.ocr_run_secondary_on_low_quality:
             return ["tesseract", "google_vision", "ocr_space"]
@@ -1018,21 +1161,21 @@ def _run_image_provider(provider: str, file_path: str) -> tuple[str, dict]:
     return "Tesseract", process_image_with_tesseract_ocr(file_path)
 
 
-def process_image_with_best_ocr(file_path: str) -> dict:
+def process_image_with_best_ocr(file_path: str, provider_override: str | None = None) -> dict:
     if error := _file_error(file_path, "Image"):
         return {"error": error}
 
     settings = get_settings()
-    provider = settings.ocr_provider.lower().strip()
+    provider = _normalize_ocr_provider(provider_override)
     attempts: list[dict] = []
     successes: list[dict] = []
 
-    if provider not in {"auto", "google_vision", "ocr_space", "tesseract"}:
+    if provider not in SUPPORTED_OCR_PROVIDERS:
         return {
             "error": "Unsupported OCR_PROVIDER. Use auto, google_vision, ocr_space, or tesseract."
         }
 
-    for provider_key in _image_provider_plan(file_path):
+    for provider_key in _image_provider_plan(file_path, provider):
         provider_name, result = _run_image_provider(provider_key, file_path)
         attempt = {
             "provider": provider_name,
@@ -1216,12 +1359,17 @@ def _create_pdf_image_ocr_temp_dir() -> Path:
     return temp_dir
 
 
-def process_pdf_embedded_images_with_best_ocr(file_path: str) -> dict:
+def process_pdf_embedded_images_with_best_ocr(
+    file_path: str,
+    provider_override: str | None = None,
+) -> dict:
     if error := _file_error(file_path):
         return {"error": error}
 
+    settings = get_settings()
+    provider = _normalize_ocr_provider(provider_override)
     started_at = perf_counter()
-    successes: list[tuple[str, dict]] = []
+    successes: list[tuple[int, str, dict]] = []
     failures: list[str] = []
     temp_dir: Path | None = None
 
@@ -1231,12 +1379,49 @@ def process_pdf_embedded_images_with_best_ocr(file_path: str) -> dict:
         if not candidates:
             return {"error": "No OCR-suitable embedded or page images were found in the PDF."}
 
-        for label, image_path in candidates:
-            result = process_image_with_best_ocr(str(image_path))
+        def run_candidate(index: int, label: str, image_path: Path) -> tuple[int, str, dict]:
+            return (
+                index,
+                label,
+                process_image_with_best_ocr(
+                    str(image_path),
+                    provider_override=provider_override,
+                ),
+            )
+
+        if provider == "google_vision":
+            candidate_results = _run_google_vision_image_candidates(candidates)
+            worker_count = 1
+            batch_count = len(_google_vision_candidate_batches(candidates))
+        else:
+            batch_count = None
+            worker_count = min(
+                len(candidates),
+                max(int(settings.pdf_image_ocr_max_workers or 1), 1),
+            )
+            if worker_count == 1:
+                candidate_results = [
+                    run_candidate(index, label, image_path)
+                    for index, (label, image_path) in enumerate(candidates)
+                ]
+            else:
+                candidate_results = []
+                with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    futures = [
+                        executor.submit(run_candidate, index, label, image_path)
+                        for index, (label, image_path) in enumerate(candidates)
+                    ]
+                    for future in as_completed(futures):
+                        try:
+                            candidate_results.append(future.result())
+                        except Exception as exc:
+                            failures.append(f"Candidate OCR worker failed: {exc}")
+
+        for index, label, result in sorted(candidate_results, key=lambda item: item[0]):
             if result.get("error"):
                 failures.append(f"{label}: {result['error']}")
                 continue
-            successes.append((label, result))
+            successes.append((index, label, result))
     finally:
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1247,14 +1432,14 @@ def process_pdf_embedded_images_with_best_ocr(file_path: str) -> dict:
             "attempts": failures,
         }
 
-    text_parts = [result.get("text") or "" for _, result in successes]
+    text_parts = [result.get("text") or "" for _, _, result in successes]
     tables = [
         table
-        for _, result in successes
+        for _, _, result in successes
         for table in result.get("tables") or []
     ]
     confidence_values: list[float] = []
-    for _, result in successes:
+    for _, _, result in successes:
         confidence = result.get("confidence")
         if confidence is None:
             continue
@@ -1275,6 +1460,9 @@ def process_pdf_embedded_images_with_best_ocr(file_path: str) -> dict:
         "extraction_method": "pdf_embedded_image_ocr",
         "processing_time_ms": round((perf_counter() - started_at) * 1000),
         "file_size_mb": round(_file_size_mb(file_path), 3),
+        "image_candidate_count": len(candidates),
+        "ocr_worker_count": worker_count,
+        "ocr_batch_count": batch_count,
         "image_candidates": [
             {
                 "source": label,
@@ -1282,27 +1470,27 @@ def process_pdf_embedded_images_with_best_ocr(file_path: str) -> dict:
                 "quality_score": result.get("quality_score"),
                 "quality_issue": result.get("quality_issue"),
             }
-            for label, result in successes
+            for _, label, result in successes
         ],
         "issues": issues,
     }
 
 
-def process_with_best_ocr(file_path: str) -> dict:
+def process_with_best_ocr(file_path: str, provider_override: str | None = None) -> dict:
     if error := _file_error(file_path):
         return {"error": error}
 
     settings = get_settings()
-    provider = settings.ocr_provider.lower().strip()
+    provider = _normalize_ocr_provider(provider_override)
     attempts: list[dict] = []
     successes: list[dict] = []
 
-    if provider not in {"auto", "google_vision", "ocr_space", "tesseract"}:
+    if provider not in SUPPORTED_OCR_PROVIDERS:
         return {
             "error": "Unsupported OCR_PROVIDER. Use auto, google_vision, ocr_space, or tesseract."
         }
 
-    for provider_key in _provider_plan(file_path):
+    for provider_key in _provider_plan(file_path, provider):
         provider_name, result = _run_provider(provider_key, file_path)
         attempt = {
             "provider": provider_name,

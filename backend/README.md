@@ -45,7 +45,8 @@ PDF_TABLE_EXTRACTION_MAX_PAGES=0
 PDF_ENABLE_IMAGE_OCR_FALLBACK=true
 PDF_IMAGE_OCR_MIN_COVERAGE=0.20
 PDF_IMAGE_OCR_MIN_DIMENSION_PX=600
-PDF_IMAGE_OCR_MAX_IMAGES=6
+PDF_IMAGE_OCR_MAX_IMAGES=50
+PDF_IMAGE_OCR_MAX_WORKERS=3
 VALIDATION_AMOUNT_ABS_TOLERANCE=0.02
 VALIDATION_AMOUNT_RELATIVE_TOLERANCE=0.005
 VALIDATION_REQUIRE_LINE_ITEMS=true
@@ -64,6 +65,7 @@ OCR_SPACE_RETRY_COUNT=2
 GOOGLE_CLOUD_VISION_CREDENTIALS_FILE=
 GOOGLE_CLOUD_VISION_TIMEOUT_SECONDS=120
 GOOGLE_CLOUD_VISION_MAX_IMAGE_MB=20
+GOOGLE_CLOUD_VISION_BATCH_SIZE=8
 TESSERACT_CMD=
 TESSERACT_LANG=eng
 OCR_DPI=300
@@ -139,6 +141,8 @@ GET http://localhost:8000/api/estimates/history/{batch_id}/workbook
 POST /api/estimates/upload
 Content-Type: multipart/form-data
 Field: files
+Optional field: ocr_provider=auto|google_vision|ocr_space|tesseract
+Optional field: force_ocr=true|false
 ```
 
 Accepts one or more PDF files. Returns:
@@ -148,7 +152,19 @@ Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
 Filename: extracted_estimates.xlsx
 ```
 
+For a single PDF:
+
+```text
+POST /api/estimates/single
+Content-Type: multipart/form-data
+Field: file
+Optional field: ocr_provider=auto|google_vision|ocr_space|tesseract
+Optional field: force_ocr=true|false
+```
+
 The endpoint validates filename, content type, PDF signature, per-file size, batch size, page count, encryption status, and PDF readability before extraction. Synchronous PDF/OCR work is executed through FastAPI's threadpool so the API event loop stays responsive during long OCR batches.
+
+When a non-auto `ocr_provider` is supplied for a PDF upload, the backend treats the request as an explicit OCR workflow. It still evaluates selectable text, tries the selected OCR provider against image candidates, and falls back to rendered-page OCR only when needed. This is the backend contract for a frontend popup that lets the user choose `google_vision` or `ocr_space` before continuing.
 
 ### Upload financial images
 
@@ -156,6 +172,7 @@ The endpoint validates filename, content type, PDF signature, per-file size, bat
 POST /api/estimates/images/upload
 Content-Type: multipart/form-data
 Field: files
+Optional field: ocr_provider=auto|google_vision|ocr_space|tesseract
 ```
 
 For a single image:
@@ -164,6 +181,7 @@ For a single image:
 POST /api/estimates/images/single
 Content-Type: multipart/form-data
 Field: file
+Optional field: ocr_provider=auto|google_vision|ocr_space|tesseract
 ```
 
 Accepts JPG, JPEG, PNG, TIF, TIFF, BMP, and GIF invoice or financial document images. The backend validates file metadata, size limits, and real image readability with Pillow, sends the image through the configured OCR provider, maps the parsed text into the same financial document model, and returns an Excel workbook.
@@ -180,6 +198,8 @@ Useful response headers:
 - `X-Estimate-Mongo-Id`
 - `X-Estimate-Batch-Duration-Ms`
 - `X-Estimate-Storage-Issues`
+- `X-Estimate-OCR-Provider`
+- `X-Estimate-Force-OCR` for PDF uploads
 
 The workbook contains only the relevant sheets for the processed documents:
 
@@ -260,7 +280,18 @@ Useful PDF settings:
 - `PDF_ENABLE_IMAGE_OCR_FALLBACK`: enables rendered-page and direct embedded-image OCR for image-heavy PDFs.
 - `PDF_IMAGE_OCR_MIN_COVERAGE`: minimum visible page area ratio before a page image is treated as OCR-worthy.
 - `PDF_IMAGE_OCR_MIN_DIMENSION_PX`: minimum image dimensions for direct page-image OCR.
-- `PDF_IMAGE_OCR_MAX_IMAGES`: cap for embedded/page images OCRed from one PDF.
+- `PDF_IMAGE_OCR_MAX_IMAGES`: cap for embedded/page images OCRed from one PDF. The default supports long image PDFs up to 50 OCR-suitable page images.
+- `PDF_IMAGE_OCR_MAX_WORKERS`: maximum extracted PDF images OCRed concurrently for non-batched providers such as OCR.Space or Tesseract. Google Vision image-PDF extraction uses `GOOGLE_CLOUD_VISION_BATCH_SIZE`.
+
+Per-request OCR selection:
+
+- Use multipart `ocr_provider=google_vision` when the uploaded PDF contains invoice screenshots or image-heavy pages and Google Cloud Vision should be tried first.
+- Use `ocr_provider=ocr_space` when OCR.Space should be tried first.
+- Use `force_ocr=true` to force OCR candidates even when the PDF contains selectable text.
+- Use `ocr_provider=auto` for normal backend routing without forcing extra OCR candidates.
+- Accepted aliases include `google`, `google_cloud`, `cloud_vision`, `vision`, `ocr.space`, `ocrspace`, and `ocr-space`.
+
+When a non-auto OCR provider is selected and the PDF has OCR-suitable embedded/page images, the backend tries direct image OCR first. If that produces useful structured data, rendered full-page OCR is skipped to avoid duplicate cloud OCR calls. Rendered OCR remains as a fallback for weak direct-image results or PDFs without usable image candidates.
 
 ## Google Cloud Vision
 
@@ -273,11 +304,12 @@ OCR_PROVIDER=google_vision
 GOOGLE_CLOUD_VISION_CREDENTIALS_FILE=google-vision-key.json
 GOOGLE_CLOUD_VISION_TIMEOUT_SECONDS=120
 GOOGLE_CLOUD_VISION_MAX_IMAGE_MB=20
+GOOGLE_CLOUD_VISION_BATCH_SIZE=8
 ```
 
 `GOOGLE_CLOUD_VISION_CREDENTIALS_FILE` is resolved relative to the `backend/` directory when it is not an absolute path. If the variable is empty, `backend/google-vision-key.json` is auto-detected when present. You can also use Google Application Default Credentials with `GOOGLE_APPLICATION_CREDENTIALS`.
 
-Google Vision output is reconstructed from word bounding boxes before mapping. This preserves invoice-like columns for item description, quantity, unit price, line total, subtotal, and grand total, reducing blank Excel fields when raw OCR text collapses table spacing. In `auto` mode, Google Vision is prioritized for image uploads and OCR-friendly image PDF content, while OCR.Space and Tesseract remain available as fallback providers.
+Google Vision output is reconstructed from word bounding boxes before mapping. This preserves invoice-like columns for item description, quantity, unit price, line total, subtotal, and grand total, reducing blank Excel fields when raw OCR text collapses table spacing. For extracted image-PDF page images, Google Vision requests are batched by `GOOGLE_CLOUD_VISION_BATCH_SIZE` to reduce network round trips on long documents. In `auto` mode, Google Vision is prioritized for image uploads and OCR-friendly image PDF content, while OCR.Space and Tesseract remain available as fallback providers.
 
 Do not commit service-account JSON files. Local Google credential filenames are ignored by `.gitignore`.
 

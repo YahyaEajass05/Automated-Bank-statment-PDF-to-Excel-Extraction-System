@@ -38,7 +38,10 @@ class Settings(BaseSettings):
         default=600, alias="PDF_IMAGE_OCR_MIN_DIMENSION_PX"
     )
     pdf_image_ocr_max_images: int = Field(
-        default=6, alias="PDF_IMAGE_OCR_MAX_IMAGES"
+        default=50, alias="PDF_IMAGE_OCR_MAX_IMAGES"
+    )
+    pdf_image_ocr_max_workers: int = Field(
+        default=3, alias="PDF_IMAGE_OCR_MAX_WORKERS"
     )
     validation_amount_abs_tolerance: float = Field(
         default=0.02, alias="VALIDATION_AMOUNT_ABS_TOLERANCE"
@@ -92,6 +95,9 @@ class Settings(BaseSettings):
     )
     google_cloud_vision_max_image_mb: float = Field(
         default=20.0, alias="GOOGLE_CLOUD_VISION_MAX_IMAGE_MB"
+    )
+    google_cloud_vision_batch_size: int = Field(
+        default=8, alias="GOOGLE_CLOUD_VISION_BATCH_SIZE"
     )
     mongodb_uri: str | None = Field(default=None, alias="MONGODB_URI")
     mongodb_database: str = Field(
@@ -231,6 +237,7 @@ class Settings(BaseSettings):
             "credentials_mode": "service_account_file" if credentials_file else "application_default_credentials",
             "timeout_seconds": self.google_cloud_vision_timeout_seconds,
             "max_image_mb": self.google_cloud_vision_max_image_mb,
+            "batch_size": self.google_cloud_vision_batch_size,
             "issues": issues,
         }
 
@@ -304,12 +311,14 @@ class Settings(BaseSettings):
             "pdf_image_ocr_min_coverage": self.pdf_image_ocr_min_coverage,
             "pdf_image_ocr_min_dimension_px": self.pdf_image_ocr_min_dimension_px,
             "pdf_image_ocr_max_images": self.pdf_image_ocr_max_images,
+            "pdf_image_ocr_max_workers": self.pdf_image_ocr_max_workers,
             "validation_amount_abs_tolerance": self.validation_amount_abs_tolerance,
             "validation_amount_relative_tolerance": self.validation_amount_relative_tolerance,
             "validation_require_line_items": self.validation_require_line_items,
             "validation_allow_negative_discount": self.validation_allow_negative_discount,
             "validation_require_estimate_metadata": self.validation_require_estimate_metadata,
             "google_cloud_vision_max_image_mb": self.google_cloud_vision_max_image_mb,
+            "google_cloud_vision_batch_size": self.google_cloud_vision_batch_size,
             "mongodb_configured": bool(self.mongodb_uri and self.mongodb_uri.strip()),
         }
 

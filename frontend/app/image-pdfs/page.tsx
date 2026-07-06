@@ -4,6 +4,7 @@ import { ChangeEvent, DragEvent, useEffect, useMemo, useRef, useState } from "re
 import {
   BatchDetail,
   DbStatus,
+  OcrUploadProvider,
   ServiceStatus,
   UploadResult,
   downloadSavedWorkbook,
@@ -16,6 +17,24 @@ import {
 
 type WorkState = "idle" | "processing" | "complete" | "error";
 type HealthState = "checking" | "online" | "degraded" | "offline";
+type PdfOcrProvider = Extract<OcrUploadProvider, "google_vision" | "ocr_space">;
+
+const PDF_OCR_OPTIONS: {
+  value: PdfOcrProvider;
+  label: string;
+  badge: string;
+}[] = [
+  {
+    value: "google_vision",
+    label: "Google Vision",
+    badge: "Layout OCR",
+  },
+  {
+    value: "ocr_space",
+    label: "OCR.Space",
+    badge: "Cloud OCR",
+  },
+];
 
 function formatFileSize(bytes: number) {
   if (!bytes) {
@@ -84,12 +103,39 @@ function workbookName(result: UploadResult | null, batchDetail: BatchDetail | nu
   );
 }
 
+function providerLabel(provider?: string) {
+  return (
+    {
+      google_vision: "Google Vision",
+      ocr_space: "OCR.Space",
+      auto: "Auto",
+      tesseract: "Tesseract",
+    }[provider || ""] || "Not selected"
+  );
+}
+
+function providerReadiness(status: ServiceStatus | undefined, provider: PdfOcrProvider) {
+  const configured =
+    provider === "google_vision"
+      ? status?.ocr?.providers?.google_vision?.configured
+      : status?.ocr?.providers?.ocr_space?.configured;
+
+  if (configured === undefined) {
+    return "Checking";
+  }
+  return configured ? "Ready" : "Needs setup";
+}
+
 export default function ImagePdfExtractionPage() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const activeExtractionRef = useRef(0);
   const [files, setFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [state, setState] = useState<WorkState>("idle");
+  const [showOcrDialog, setShowOcrDialog] = useState(false);
+  const [selectedOcrProvider, setSelectedOcrProvider] =
+    useState<PdfOcrProvider>("google_vision");
+  const [activeOcrProvider, setActiveOcrProvider] = useState<PdfOcrProvider | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
   const [noticeMessage, setNoticeMessage] = useState("");
   const [downloadUrl, setDownloadUrl] = useState("");
@@ -112,6 +158,11 @@ export default function ImagePdfExtractionPage() {
   const maxBatchMb = serviceStatus?.limits?.max_upload_batch_mb ?? 150;
   const imageFallbackEnabled = serviceStatus?.limits?.pdf_enable_image_ocr_fallback;
   const ocrProvider = serviceStatus?.ocr?.preferred_provider || "checking";
+  const selectedProviderLabel = activeOcrProvider
+    ? providerLabel(activeOcrProvider)
+    : showOcrDialog
+      ? providerLabel(selectedOcrProvider)
+      : "Not selected";
 
   useEffect(() => {
     refreshHealth();
@@ -152,7 +203,10 @@ export default function ImagePdfExtractionPage() {
     setState(nextState);
   }
 
-  async function startImagePdfExtraction(nextFiles: File[]) {
+  async function startImagePdfExtraction(
+    nextFiles: File[],
+    ocrProviderOverride: PdfOcrProvider,
+  ) {
     if (nextFiles.length === 0) {
       return;
     }
@@ -164,8 +218,12 @@ export default function ImagePdfExtractionPage() {
     try {
       const upload =
         nextFiles.length === 1
-          ? await uploadSingleEstimatePdf(nextFiles[0])
-          : await uploadEstimatePdfs(nextFiles);
+          ? await uploadSingleEstimatePdf(nextFiles[0], {
+              ocrProvider: ocrProviderOverride,
+            })
+          : await uploadEstimatePdfs(nextFiles, {
+              ocrProvider: ocrProviderOverride,
+            });
 
       if (activeExtractionRef.current !== extractionId) {
         return;
@@ -223,7 +281,9 @@ export default function ImagePdfExtractionPage() {
         ? `${ignoredCount} unsupported or duplicate file${ignoredCount === 1 ? "" : "s"} ignored.`
         : "",
     );
-    void startImagePdfExtraction(nextFiles);
+    setActiveOcrProvider(null);
+    resetResult();
+    setShowOcrDialog(true);
   }
 
   function handleInputChange(event: ChangeEvent<HTMLInputElement>) {
@@ -237,10 +297,30 @@ export default function ImagePdfExtractionPage() {
     addFiles(event.dataTransfer.files);
   }
 
+  function confirmOcrSelection() {
+    if (files.length === 0 || state === "processing") {
+      return;
+    }
+    setShowOcrDialog(false);
+    setActiveOcrProvider(selectedOcrProvider);
+    void startImagePdfExtraction(files, selectedOcrProvider);
+  }
+
+  function cancelOcrSelection() {
+    activeExtractionRef.current += 1;
+    setShowOcrDialog(false);
+    setActiveOcrProvider(null);
+    setFiles([]);
+    setNoticeMessage("");
+    resetResult();
+  }
+
   function clearFiles() {
     activeExtractionRef.current += 1;
     setFiles([]);
     setNoticeMessage("");
+    setShowOcrDialog(false);
+    setActiveOcrProvider(null);
     resetResult();
   }
 
@@ -248,6 +328,8 @@ export default function ImagePdfExtractionPage() {
     activeExtractionRef.current += 1;
     setFiles(files.filter((_, fileIndex) => fileIndex !== index));
     setNoticeMessage("");
+    setShowOcrDialog(false);
+    setActiveOcrProvider(null);
     resetResult();
   }
 
@@ -350,6 +432,90 @@ export default function ImagePdfExtractionPage() {
           </div>
         ) : null}
 
+        {showOcrDialog ? (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 px-4 py-6">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="ocr-provider-title"
+              className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-5 shadow-xl"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <p className="text-sm font-semibold uppercase tracking-wide text-teal-700">
+                    Image PDF OCR
+                  </p>
+                  <h2 id="ocr-provider-title" className="mt-1 text-xl font-semibold text-slate-950">
+                    Select OCR provider
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={cancelOcrSelection}
+                  className="rounded-md border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-600 transition hover:border-red-300 hover:text-red-700"
+                >
+                  Close
+                </button>
+              </div>
+
+              <div className="mt-5 grid gap-3">
+                {PDF_OCR_OPTIONS.map((option) => {
+                  const selected = selectedOcrProvider === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => setSelectedOcrProvider(option.value)}
+                      aria-pressed={selected}
+                      className={`grid gap-3 rounded-md border p-4 text-left transition sm:grid-cols-[1fr_auto] sm:items-center ${
+                        selected
+                          ? "border-teal-700 bg-teal-50 text-slate-950 shadow-sm"
+                          : "border-slate-200 bg-white text-slate-800 hover:border-teal-500"
+                      }`}
+                    >
+                      <span>
+                        <span className="block text-base font-semibold">{option.label}</span>
+                        <span className="mt-1 block text-sm text-slate-500">{option.badge}</span>
+                      </span>
+                      <span
+                        className={`inline-flex min-h-9 items-center justify-center rounded-md border px-3 text-sm font-semibold ${
+                          selected
+                            ? "border-teal-700 bg-white text-teal-800"
+                            : "border-slate-200 bg-slate-50 text-slate-600"
+                        }`}
+                      >
+                        {providerReadiness(serviceStatus, option.value)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mt-5 grid gap-3 sm:grid-cols-[1fr_auto] sm:items-center">
+                <p className="text-sm text-slate-500">
+                  {files.length} PDF{files.length === 1 ? "" : "s"} selected
+                </p>
+                <div className="flex gap-3">
+                  <button
+                    type="button"
+                    onClick={cancelOcrSelection}
+                    className="min-h-11 rounded-md border border-slate-300 px-4 text-sm font-semibold text-slate-700 transition hover:border-red-400 hover:text-red-700"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={confirmOcrSelection}
+                    className="min-h-11 rounded-md bg-teal-700 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-teal-800"
+                  >
+                    Continue
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
         <section className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_420px]">
           <div className="grid gap-5">
             <div className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
@@ -398,7 +564,7 @@ export default function ImagePdfExtractionPage() {
                   <p className="mt-2 text-sm text-slate-500">
                     {files.length > 0
                       ? `${files.length} selected, ${formatFileSize(totalSize)}`
-                      : "Extraction starts automatically after selection."}
+                      : "Choose PDFs, then select the OCR provider."}
                   </p>
                 </div>
                 <button
@@ -508,13 +674,29 @@ export default function ImagePdfExtractionPage() {
                 <p className="text-sm font-semibold capitalize text-slate-800">{state}</p>
                 <p className="mt-1 text-sm leading-6 text-slate-600">
                   {state === "idle"
-                    ? "Drop or choose PDFs to start OCR extraction automatically."
+                    ? "Drop or choose PDFs, then select Google Vision or OCR.Space."
                     : state === "processing"
-                      ? `Extracting ${files.length} PDF${files.length === 1 ? "" : "s"} and preparing the workbook.`
+                      ? `Extracting ${files.length} PDF${files.length === 1 ? "" : "s"} with ${selectedProviderLabel}.`
                       : state === "complete"
                         ? "Workbook downloaded automatically."
                         : errorMessage}
                 </p>
+                <dl className="mt-3 grid gap-1 text-xs text-slate-500">
+                  <div className="flex justify-between gap-3">
+                    <dt>Selected OCR</dt>
+                    <dd className="font-medium text-slate-700">
+                      {result?.ocrProvider || selectedProviderLabel}
+                    </dd>
+                  </div>
+                  {result?.forceOcr !== null && result?.forceOcr !== undefined ? (
+                    <div className="flex justify-between gap-3">
+                      <dt>Forced OCR</dt>
+                      <dd className="font-medium text-slate-700">
+                        {result.forceOcr ? "Yes" : "No"}
+                      </dd>
+                    </div>
+                  ) : null}
+                </dl>
                 {state === "processing" ? (
                   <div className="mt-4 h-2 overflow-hidden rounded-full bg-white">
                     <div className="h-full w-1/2 animate-pulse rounded-full bg-teal-700" />
